@@ -14,6 +14,8 @@ import tomllib
 from pathlib import Path
 from typing import Any
 
+from validate_bundle import COORDINATOR_ONLY_TOOLS, OPERATION_TOOLS
+
 DEFAULT_REPO_ROOT = Path(__file__).resolve().parents[3]
 TRAINING_BACKENDS = ("chemprop", "lightgbm", "tabicl")
 TRAINING_MARKER = "QSARIA_TRAINING="
@@ -21,6 +23,11 @@ TRAINING_MARKER = "QSARIA_TRAINING="
 
 def _result(name: str, ok: bool, detail: str) -> dict[str, Any]:
     return {"check": name, "ok": ok, "detail": detail}
+
+
+def _expected_tools(contract: dict[str, Any]) -> set[str]:
+    role_tools = {tool for names in contract["roles"].values() for tool in names}
+    return role_tools | COORDINATOR_ONLY_TOOLS | OPERATION_TOOLS
 
 
 def _training_readiness(payload: dict[str, Any]) -> tuple[bool, str]:
@@ -129,24 +136,8 @@ def run_checks(repo_root: Path, *, require_training: bool = True) -> list[dict[s
     contract_path = repo_root / "plugins" / "qsaria-codex" / "contracts" / "agent-tools.json"
     try:
         contract = json.loads(contract_path.read_text(encoding="utf-8"))
-        expected_tools = {
-            tool for role_tools in (contract.get("roles") or {}).values() for tool in role_tools
-        }
-        expected_tools.update(
-            {
-                "qsaria_create_experiment",
-                "qsaria_list_experiments",
-                "qsaria_complete_experiment",
-                "qsaria_curation_start_operation",
-                "qsaria_training_start_operation",
-                "qsaria_registry_start_operation",
-                "qsaria_inference_start_operation",
-                "qsaria_list_operations",
-                "qsaria_get_operation_state",
-                "qsaria_get_operation_result",
-            }
-        )
-    except (OSError, json.JSONDecodeError, AttributeError) as exc:
+        expected_tools = _expected_tools(contract)
+    except (OSError, json.JSONDecodeError, AttributeError, KeyError, TypeError) as exc:
         results.append(_result("tool-inventory", False, f"invalid agent-tools contract: {exc}"))
         return results
 
