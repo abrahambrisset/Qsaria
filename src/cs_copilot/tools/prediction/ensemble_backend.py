@@ -28,6 +28,7 @@ from .backend_capabilities import (
 )
 from .chemprop_backend import ChempropBackend
 from .lightgbm_backend import LightGBMBackend
+from .prediction_rows import ROW_ID, align_rows
 from .qsar_training_policy import safe_slug
 from .tabicl_backend import TabICLBackend
 from .training_orchestration import is_classification_task, is_multiclass_task, json_safe_label
@@ -445,6 +446,8 @@ class EnsembleBackend(PredictionBackend):
                     return_uncertainty=False,
                 )
                 frame = _read_csv(component_path)
+                if ROW_ID in source_df:
+                    frame = align_rows(source_df, frame)
                 if task_is_classification:
                     column = (
                         "prediction"
@@ -537,6 +540,8 @@ class EnsembleBackend(PredictionBackend):
                 }
             )
         result_df = pd.concat([aggregate, component_df], axis=1)
+        if ROW_ID in source_df:
+            result_df[ROW_ID] = source_df[ROW_ID].to_numpy()
         result_df.to_csv(output_path, index=False)
         ensemble_inference_summary = {
             "report_kind": "ensemble_inference",

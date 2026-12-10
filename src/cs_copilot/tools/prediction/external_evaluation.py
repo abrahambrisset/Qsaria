@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import json
+from functools import partial
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence
 
@@ -22,21 +23,27 @@ from cs_copilot.tools.chemistry.standardize import (
 )
 
 from .applicability_domain import (
-    AD_COLUMNS,
     BOUNDING_BOX_METHOD,
     has_modern_applicability_domain,
     score_record_applicability_domain,
 )
 from .backend import PredictionModelRecord
-from .qsar_reporting import build_external_evaluation_reporting_handoff
+from .prediction_rows import (
+    attach_domain_scores,
+    merge_fresh_predictions,
+    prediction_input,
+    prediction_status,
+)
+from .qsar_reporting import build_external_evaluation_reporting_handoff, render_scorecard
 from .qsar_response_compaction import compact_applicability_domain_for_response
 from .qsar_training_policy import project_now, safe_slug
 from .training_orchestration import (
-    compute_classification_metrics,
+    classification_metrics_from_prediction_frame,
     compute_regression_metrics,
     is_classification_task,
     is_multiclass_task,
     json_safe_label,
+    normalize_task_type,
     resolve_class_labels,
 )
 
@@ -153,7 +160,11 @@ def _plot_regression(y_true: pd.Series, y_pred: pd.Series, output_dir: Path) -> 
     output_dir.mkdir(parents=True, exist_ok=True)
     actual = pd.to_numeric(y_true, errors="coerce")
     predicted = pd.to_numeric(y_pred, errors="coerce")
-    frame = pd.DataFrame({"actual": actual, "predicted": predicted}).dropna()
+    frame = (
+        pd.DataFrame({"actual": actual, "predicted": predicted})
+        .replace([np.inf, -np.inf], np.nan)
+        .dropna()
+    )
     if frame.empty:
         return {}
     residuals = frame["actual"] - frame["predicted"]
@@ -345,6 +356,7 @@ def _write_report(
     ad_metrics_by_target: Mapping[str, Any],
     ad_summary: Mapping[str, Any],
     artifacts: Mapping[str, Any],
+    presentation: Mapping[str, Any],
 ) -> None:
     def metric_summary(values: Mapping[str, Any]) -> str:
         if not values:
@@ -382,6 +394,24 @@ def _write_report(
         f"- Predictions file: `{artifacts.get('predictions')}`",
         "",
     ]
+    summaries = metrics.get("target_metrics") or {"": metrics}
+    for target_label, target_values in summaries.items():
+        if target_label:
+            lines.extend([f"### {target_label}", ""])
+        lines.extend(
+            [
+                render_scorecard(
+                    target_values,
+                    task_type=task_type,
+                    split="external",
+                    unit=target_values.get("unit"),
+                    experience=presentation.get("audience", "expert"),
+                    primary_metric=presentation.get("metric"),
+                    direction=presentation.get("direction"),
+                ),
+                "",
+            ]
+        )
     if ad_summary:
         lines.extend(
             [
@@ -426,6 +456,33 @@ def _write_report(
     path.write_text("\n".join(lines))
 
 
+def _score_external_target(
+    frame: pd.DataFrame,
+    *,
+    target: str,
+    pred_col: str,
+    classification: bool,
+    class_labels: Optional[Sequence[Any]],
+    primary_target: bool,
+    absolute_error_tolerance: Optional[float],
+) -> Dict[str, Any]:
+    if classification:
+        return classification_metrics_from_prediction_frame(
+            frame,
+            true_column=target,
+            prediction_column=pred_col,
+            target_column=target,
+            class_labels=class_labels,
+            primary_target=primary_target,
+        )
+    return compute_regression_metrics(
+        frame[target],
+        frame[pred_col],
+        target_column=target,
+        absolute_error_tolerance=absolute_error_tolerance,
+    )
+
+
 def evaluate_model_on_external_dataset(
     *,
     record: PredictionModelRecord,
@@ -434,6 +491,11 @@ def evaluate_model_on_external_dataset(
     smiles_column: str = "smiles",
     target_columns: Optional[Sequence[str]] = None,
     evaluation_label: Optional[str] = None,
+    absolute_error_tolerance: Optional[float] = None,
+    unit: Optional[str] = None,
+    scorecard_presentation: Optional[Dict[str, Any]] = None,
+    protocol_endpoint: Optional[str] = None,
+    protocol_task_type: Optional[str] = None,
 ) -> Dict[str, Any]:
     if not record.metadata_path:
         raise ValueError(
@@ -445,14 +507,64 @@ def evaluate_model_on_external_dataset(
     if not metadata_path.exists():
         raise ValueError(f"Model metadata_path does not exist: {metadata_path}")
 
-    source_df = _read_csv(test_csv)
     resolved_targets = _resolve_target_columns(record, target_columns)
+    frozen_protocol = bool(
+        protocol_endpoint or protocol_task_type or (scorecard_presentation or {}).get("snapshot_id")
+    )
+    settings_sources = (record.training_data_summary or {}, record.inference_profile or {})
+    if frozen_protocol:
+        # The catalog target columns describe scientific identity. A historical
+        # endpoint_name is a display slug derived from the model/dataset name.
+        catalog_targets = list(record.task.target_columns or [])
+        expected_targets = [protocol_endpoint] if protocol_endpoint else resolved_targets
+        if resolved_targets != expected_targets or (
+            catalog_targets and any(target not in catalog_targets for target in expected_targets)
+        ):
+            raise ValueError(
+                f"Frozen protocol endpoint {expected_targets} does not match the evaluation targets "
+                f"{resolved_targets} and catalog targets {catalog_targets}."
+            )
+        if (
+            protocol_task_type
+            and record.task.task_type
+            and (
+                normalize_task_type(record.task.task_type)
+                != normalize_task_type(protocol_task_type)
+            )
+        ):
+            raise ValueError(
+                f"Frozen protocol task {protocol_task_type!r} differs from catalog task {record.task.task_type!r}."
+            )
+        for settings in settings_sources:
+            catalog_unit = settings.get("unit")
+            if unit and catalog_unit and unit.strip() != str(catalog_unit).strip():
+                raise ValueError(
+                    f"Frozen protocol unit {unit!r} differs from catalog unit {catalog_unit!r}."
+                )
+    for settings in settings_sources:
+        if absolute_error_tolerance is None and not frozen_protocol:
+            absolute_error_tolerance = settings.get("absolute_error_tolerance")
+        if unit is None:
+            unit = settings.get("unit")
+        if scorecard_presentation is None:
+            scorecard_presentation = settings.get("scorecard_presentation")
+    source_df = _read_csv(test_csv)
     missing_targets = [column for column in resolved_targets if column not in source_df.columns]
     if missing_targets:
         raise ValueError(
             "External evaluation dataset is missing required target columns: "
             f"{missing_targets}. No evaluation was written."
         )
+    if absolute_error_tolerance is not None:
+        if (
+            record.task.task_type != "regression"
+            or len(resolved_targets) != 1
+            or not np.isfinite(absolute_error_tolerance)
+            or absolute_error_tolerance < 0
+        ):
+            raise ValueError(
+                "absolute_error_tolerance requires a single regression target and a finite nonnegative tolerance."
+            )
     smiles_found = resolve_smiles_column_name(source_df, smiles_column)
 
     created_at = project_now()
@@ -470,8 +582,10 @@ def evaluate_model_on_external_dataset(
         input_df["smiles"] = input_df[smiles_found]
         input_df = input_df.drop(columns=[smiles_found])
     evaluation_input = eval_dir / "evaluation_input.csv"
-    prediction_input = input_df.drop(columns=resolved_targets, errors="ignore")
-    prediction_input.to_csv(evaluation_input, index=False)
+    prepared = prediction_input(
+        input_df, list(dict.fromkeys([*record.task.target_columns, *resolved_targets]))
+    )
+    prepared.to_csv(evaluation_input, index=False)
 
     predictions_path = eval_dir / "predictions.csv"
     backend.predict_from_csv(
@@ -484,6 +598,11 @@ def evaluate_model_on_external_dataset(
     predictions_only = _normalize_prediction_columns(
         pd.read_csv(predictions_path), resolved_targets
     )
+    for target in resolved_targets:
+        _prediction_column(predictions_only, target, single_target=len(resolved_targets) == 1)
+    enriched = merge_fresh_predictions(
+        source_df, prepared, predictions_only, resolved_targets, observed_targets=resolved_targets
+    )
     ad_result: Dict[str, Any] = {}
     if has_modern_applicability_domain(record.applicability_domain or {}):
         ad_result = score_record_applicability_domain(
@@ -494,26 +613,10 @@ def evaluate_model_on_external_dataset(
             backend=backend,
         )
         if ad_result.get("scores") is not None:
-            for column in AD_COLUMNS:
-                if column in predictions_only.columns:
-                    predictions_only = predictions_only.drop(columns=[column])
-            predictions_only = pd.concat(
-                [
-                    predictions_only.reset_index(drop=True),
-                    ad_result["scores"].reset_index(drop=True),
-                ],
-                axis=1,
-            )
-    predictions_only.to_csv(predictions_path, index=False)
-    prediction_columns = [
-        column for column in predictions_only.columns if column not in source_df.columns
-    ]
-    enriched = pd.concat(
-        [
-            source_df.reset_index(drop=True),
-            predictions_only[prediction_columns].reset_index(drop=True),
-        ],
-        axis=1,
+            enriched = attach_domain_scores(enriched, ad_result["scores"])
+    valid_predictions = prediction_status(enriched, resolved_targets, record.task.task_type)
+    enriched["prediction_status"] = valid_predictions.map(
+        {True: "predicted", False: "missing_prediction"}
     )
     enriched.to_csv(predictions_path, index=False)
 
@@ -526,85 +629,59 @@ def evaluate_model_on_external_dataset(
     for target in resolved_targets:
         pred_col = _prediction_column(enriched, target, single_target=single_target)
         score_col = _score_column(enriched, target, single_target=single_target)
-        if is_classification_task(task_type):
-            scores = enriched[score_col] if score_col else None
-            metric_values = compute_classification_metrics(
-                enriched[target],
-                enriched[pred_col],
-                positive_scores=scores,
-                target_column=target,
-            )
-            target_plot_dir = (
-                eval_dir / "plots" / target if len(resolved_targets) > 1 else eval_dir / "plots"
-            )
+        classification = is_classification_task(task_type)
+        class_labels = None
+        if classification:
+            for settings in (record.inference_profile or {}, record.training_data_summary or {}):
+                target_settings = (settings.get("classification_targets") or {}).get(target) or {}
+                class_labels = target_settings.get("class_labels") or (
+                    settings.get("class_labels") if single_target else None
+                )
+                if class_labels:
+                    break
+
+            if not class_labels:
+                class_labels = resolve_class_labels(
+                    pd.concat([enriched[target], enriched[pred_col]])
+                )
+
+        score_subset = partial(
+            _score_external_target,
+            target=target,
+            pred_col=pred_col,
+            classification=classification,
+            class_labels=class_labels,
+            primary_target=(target == resolved_targets[0]),
+            absolute_error_tolerance=absolute_error_tolerance,
+        )
+        metric_values = score_subset(enriched)
+        target_plot_dir = (
+            eval_dir / "plots" / target if len(resolved_targets) > 1 else eval_dir / "plots"
+        )
+        if classification:
             plot_artifacts[target] = _plot_classification(
                 enriched[target],
                 enriched[pred_col],
-                scores=scores,
+                scores=enriched[score_col] if score_col else None,
                 output_dir=target_plot_dir,
             )
         else:
-            metric_values = compute_regression_metrics(
-                enriched[target],
-                enriched[pred_col],
-                target_column=target,
-            )
-            target_plot_dir = (
-                eval_dir / "plots" / target if len(resolved_targets) > 1 else eval_dir / "plots"
-            )
             plot_artifacts[target] = _plot_regression(
                 enriched[target], enriched[pred_col], target_plot_dir
             )
+        metric_values["eligible_count"] = len(enriched)
+        metric_values["scored_count"] = int(metric_values.get("n") or 0)
+        if unit is not None:
+            metric_values["unit"] = unit
         target_metrics[target] = metric_values
         if "ad_status" in enriched.columns:
             in_domain = enriched.loc[enriched["ad_status"] == "in_domain"]
             out_domain = enriched.loc[enriched["ad_status"] == "out_of_domain"]
-            if is_classification_task(task_type):
-                ad_metrics_by_target[target] = {
-                    "metrics_all": metric_values,
-                    "metrics_in_domain": (
-                        compute_classification_metrics(
-                            in_domain[target],
-                            in_domain[pred_col],
-                            positive_scores=in_domain[score_col] if score_col else None,
-                            target_column=target,
-                        )
-                        if not in_domain.empty
-                        else {}
-                    ),
-                    "metrics_out_of_domain": (
-                        compute_classification_metrics(
-                            out_domain[target],
-                            out_domain[pred_col],
-                            positive_scores=out_domain[score_col] if score_col else None,
-                            target_column=target,
-                        )
-                        if not out_domain.empty
-                        else {}
-                    ),
-                }
-            else:
-                ad_metrics_by_target[target] = {
-                    "metrics_all": metric_values,
-                    "metrics_in_domain": (
-                        compute_regression_metrics(
-                            in_domain[target],
-                            in_domain[pred_col],
-                            target_column=target,
-                        )
-                        if not in_domain.empty
-                        else {}
-                    ),
-                    "metrics_out_of_domain": (
-                        compute_regression_metrics(
-                            out_domain[target],
-                            out_domain[pred_col],
-                            target_column=target,
-                        )
-                        if not out_domain.empty
-                        else {}
-                    ),
-                }
+            ad_metrics_by_target[target] = {
+                "metrics_all": metric_values,
+                "metrics_in_domain": score_subset(in_domain) if not in_domain.empty else {},
+                "metrics_out_of_domain": score_subset(out_domain) if not out_domain.empty else {},
+            }
             ad_metrics_by_target[target].update(
                 {
                     "coverage_in_domain": (
@@ -656,6 +733,11 @@ def evaluate_model_on_external_dataset(
         "task_type": task_type,
         "dataset_path": test_csv,
         "row_count": int(len(source_df)),
+        "attempted_count": len(source_df),
+        "predicted_count": int(valid_predictions.sum()),
+        "scored_count_by_target": {t: m["scored_count"] for t, m in target_metrics.items()},
+        "unit": unit,
+        "scorecard_presentation": scorecard_presentation,
         "smiles_column": smiles_found,
         "target_columns": resolved_targets,
         "metrics": metrics,
@@ -686,6 +768,7 @@ def evaluate_model_on_external_dataset(
         ad_metrics_by_target=ad_metrics_by_target,
         ad_summary=ad_result.get("summary") or {},
         artifacts=artifacts,
+        presentation=scorecard_presentation or {},
     )
 
     metadata = json.loads(metadata_path.read_text())

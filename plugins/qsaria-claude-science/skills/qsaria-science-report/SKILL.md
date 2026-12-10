@@ -27,3 +27,5 @@ Build one fresh handoff with `agent="qsaria_report"` and
 `terminal_failure`. A completed or partial handoff claims exactly the saved
 report artifact. Record the handoff once and submit the normalized envelope
 through `host.submit_output`.
+
+When a protocol is present, use the saved audience and endpoint unit. Explain the scientific choices for a guided audience or summarize them compactly for an expert. Preserve the same scored populations, metric values, and limitations. Cite accepted paper evidence as rationale for the protocol.

@@ -6,6 +6,7 @@ authors = [
     {name = "Alexey Orlov",email = "data2scale@gmail.com"},
 ]
 dependencies = [
+    "filelock>=3",
     "pydantic>=2.12,<3",
     "seaborn>=0.13.2",
     "jupyterlab>=4.4.9",
@@ -72,6 +73,7 @@ packages = ["src/cs_copilot"]
 "workflow_catalog" = "cs_copilot/workflows/catalog"
 
 [project.scripts]
+qsaria-protocol = "cs_copilot.protocol_cli:main"
 cscopilot = "cs_copilot.cli:main"
 cscopilot-mcp = "cs_copilot.mcp.__main__:main"
 cscopilot-mcp-serve = "cs_copilot.mcp.__main__:serve_main"

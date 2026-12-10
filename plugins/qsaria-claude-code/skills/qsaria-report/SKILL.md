@@ -51,3 +51,5 @@ Never submit a reporting toolkit payload directly.
 
 Call `qsaria_record_handoff` exactly once immediately before returning and
 return its normalized envelope. Do not include the separate Claude analysis.
+
+When a protocol is present, use the saved audience and endpoint unit. Explain the scientific choices for a guided audience or summarize them compactly for an expert. Preserve the same scored populations, metric values, and limitations. Cite accepted paper evidence as rationale for the protocol.

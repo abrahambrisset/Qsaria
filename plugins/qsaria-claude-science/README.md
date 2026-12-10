@@ -6,7 +6,7 @@ artifacts, and model store while keeping the repository read-only during a
 scientific session.
 
 Compatibility: Claude Science 0.1.21 or later. Preflight blocks the pilot when
-an older desktop build is detected. Qsaria exposes 46 unchanged
+an older desktop build is detected. Qsaria exposes 48
 synchronous tools plus seven durable start/poll tools used to stay below
 Science's 60-second MCP call limit. The MCP never launches an LLM or Agno team.
 

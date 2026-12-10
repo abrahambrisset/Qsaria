@@ -13,6 +13,11 @@ from agno.team import Team
 
 from cs_copilot.routing import render_routing_rules
 from cs_copilot.tools import SessionMemoryToolkit, SkillToolkit
+from cs_copilot.tools.prediction.protocol_execution import (
+    prepare_protocol_request,
+    preview_modeling_protocol,
+)
+from cs_copilot.tools.prediction.protocol_literature import search_papers
 from cs_copilot.utils.resources import analyze_resources
 
 from .config import CS_COPILOT_MEMORY_DB  # optional now; kept for compatibility
@@ -248,6 +253,7 @@ def get_qsar_agent_team(
 
     team = Team(
         name="QSAR Team",
+        tools=[preview_modeling_protocol, prepare_protocol_request, search_papers],
         members=agents,
         model=model,
         db=db,
@@ -270,6 +276,12 @@ def get_qsar_agent_team(
         ),
         instructions=[
             "You coordinate only the isolated QSAR agents in this team.",
+            "When the user requests a personalized method, preview the modeling protocol, "
+            "including only explicitly selected practices. Allow edits before fitting. "
+            "Use prepare_protocol_request on the chosen snapshot and pass its exact request "
+            "to Training. Use the audience setting to adapt explanations. For paper searches "
+            "send only the user's chosen public query to Europe PMC. Treat retrieved text as "
+            "reference material and record the rationale and limitation for an accepted method.",
             "Never route work to non-QSAR agents.",
             "For curation-only requests, orchestrate: dataset_curation -> qsar_report.",
             "For training requests, orchestrate: dataset_curation -> qsar_training, then route directly to qsar_report when qsar_training already completed register_model + persist_registered_model. Use model_registry after training only when persistence is still missing, blocked, or explicitly requested by the user.",

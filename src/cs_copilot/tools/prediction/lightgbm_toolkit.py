@@ -81,8 +81,8 @@ from .training_orchestration import (
     build_applicability_domain_for_training,
     build_cross_validation_artifacts,
     build_training_plots_if_possible,
+    classification_metrics_from_prediction_frame,
     collect_training_bundle_files,
-    compute_classification_metrics,
     compute_regression_metrics,
     materialize_primary_protocol_artifacts,
     normalize_json_list_argument,
@@ -1439,11 +1439,13 @@ class LightGBMToolkit(Toolkit):
                             selected["y_true"],
                             selected["y_pred"],
                             target_column=task.target_columns[0],
+                            absolute_error_tolerance=base_args.get("absolute_error_tolerance"),
                         )
                     else:
-                        metrics_by_subset[subset] = compute_classification_metrics(
-                            selected["y_true"],
-                            selected["y_pred"],
+                        metrics_by_subset[subset] = classification_metrics_from_prediction_frame(
+                            selected,
+                            true_column="y_true",
+                            prediction_column="y_pred",
                             class_labels=candidate.get("class_labels") or None,
                             target_column=task.target_columns[0],
                         )
@@ -1591,6 +1593,7 @@ class LightGBMToolkit(Toolkit):
                 "backend_split_type": split_run["backend_split_type"],
                 "seed": split_run["seed"],
                 "metrics": {"validation": selection_metrics},
+                "selection_split_payload": split_payload,
                 "selection_validation": {
                     "metrics": best_trial.get("metrics") or {},
                     "diagnostics": best_trial.get("diagnostics") or {},
@@ -1768,6 +1771,7 @@ class LightGBMToolkit(Toolkit):
                 "config_path": root_artifacts.get("config_path") or final_run.get("config_path"),
                 "splits_path": root_artifacts.get("splits_path") or final_run.get("splits_path"),
                 "metrics": final_metrics,
+                "selection_split_payload": split_payload,
                 "selection_validation": {
                     "metrics": best_trial.get("metrics") or {},
                     "diagnostics": best_trial.get("diagnostics") or {},
@@ -2507,6 +2511,10 @@ class LightGBMToolkit(Toolkit):
             cross_validation_artifacts = build_cross_validation_artifacts(
                 split_results=split_results,
                 output_dir=root_output_path / "cross_validation",
+                task_type=task.task_type,
+                absolute_error_tolerance=training_policy["resolved_parameters"].get(
+                    "absolute_error_tolerance"
+                ),
                 target_column=target_column,
             )
         if is_cv_protocol and protocol_policy.get("final_refit", True):

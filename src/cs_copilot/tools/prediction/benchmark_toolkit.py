@@ -6,8 +6,11 @@ Benchmark orchestration for multi-backend QSAR campaigns.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
+import math
+import secrets
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -18,6 +21,7 @@ from agno.tools.toolkit import Toolkit
 
 from cs_copilot.storage import S3
 
+from .backend_capabilities import BACKEND_CAPABILITIES
 from .model_registry_toolkit import ModelRegistryToolkit
 from .qsar_contracts import (
     ChempropConfig,
@@ -27,21 +31,24 @@ from .qsar_contracts import (
     MolecularGraphRepresentation,
     QsariaBenchmarkRequest,
     QsariaTrainingRequest,
-    StandardQsarValidation,
     TabICLConfig,
     TuningConfig,
+    TuningObjective,
     ValidationConfig,
     canonical_validation_strategy,
 )
 from .qsar_training_policy import (
+    SEED_MAX,
+    SEED_MIN,
     describe_compute_environment,
     resolve_training_profile,
     safe_slug,
     seed_policy_reporting_text,
     seed_policy_reproducibility_metadata,
 )
-from .qsar_training_toolkit import QSARTrainingToolkit
+from .qsar_training_toolkit import QSAR_ROW_ID_COLUMN, QSARTrainingToolkit, _agent_storage_path
 from .qsar_validation_strategy import resolve_validation_strategy
+from .tabicl_toolkit import _clean_split_source_target_for_task
 from .tabular_representations import (
     get_tabular_representation,
     tabular_candidates_for_backend,
@@ -75,9 +82,140 @@ def _safe_float(value: Any) -> Optional[float]:
     if value is None:
         return None
     try:
-        return float(value)
-    except Exception:
+        converted = float(value)
+        return converted if math.isfinite(converted) else None
+    except (ValueError, TypeError, OverflowError):
         return None
+
+
+def _validation_score(result: Dict[str, Any], metric: str, expected: int) -> Dict[str, Any]:
+    """Treat each planned validation split equally and require a complete set."""
+    splits = result.get("split_results") or []
+    if expected == 1:
+        # A tuned holdout's nested run is the deployment refit. The top-level
+        # validation entry is the winning trial evaluated before that refit.
+        sources = [result, *splits] if len(splits) <= 1 else []
+    else:
+        sources = splits
+    scores = []
+    sample_counts = []
+    for item in sources:
+        metrics = (item.get("selection_validation") or {}).get("metrics") or {}
+        values = metrics.get("all") or (item.get("metrics") or {}).get("validation") or {}
+        value = _safe_float(values.get(metric))
+        if value is not None:
+            scores.append(value)
+            count = values.get("n")
+            sample_counts.append(count if type(count) is int and count > 0 else None)
+            if expected == 1:
+                break
+    complete = len(scores) == expected and (expected == 1 or len(splits) == expected)
+    return {
+        "selection_score": sum(scores) / expected if complete and expected else None,
+        "selection_scored_splits": len(scores),
+        "selection_expected_splits": expected,
+        "selection_sample_counts": sample_counts,
+    }
+
+
+def _validation_evidence(result: Dict[str, Any]) -> Dict[str, Any]:
+    # The public facade deliberately compacts split payloads out of its response.
+    # Its canonical summary retains pre-refit HPO assignments and each scored fold.
+    path = result.get("canonical_summary_path") or result.get("summary_path")
+    if path:
+        try:
+            with S3.open(str(path), "r") as handle:
+                summary = json.load(handle)
+            if isinstance(summary, dict):
+                return {**result, **summary}
+        except (OSError, ValueError) as exc:
+            logger.info("Validation summary is unavailable at %s: %s", path, exc)
+    return result
+
+
+def _validation_indices(run: Dict[str, Any]) -> Optional[list[int]]:
+    payload = run.get("selection_split_payload") or run.get("split_payload")
+    if not payload:
+        path = run.get("splits_path") or run.get("chemprop_splits_file")
+        if path:
+            with S3.open(str(path), "r") as handle:
+                payload = json.load(handle)
+    if not isinstance(payload, list) or len(payload) != 1 or not isinstance(payload[0], dict):
+        return None
+    positions = payload[0].get("val") or payload[0].get("validation")
+    if not isinstance(positions, list) or not positions:
+        return None
+    if any(type(i) is not int or i < 0 for i in positions) or len(set(positions)) != len(positions):
+        return None
+    return positions
+
+
+def _validation_rows_digest(
+    result: Dict[str, Any],
+    *,
+    expected: int,
+    sample_counts: list[Optional[int]],
+    train_csv: str,
+    smiles_column: str,
+    target_columns: list[str],
+    task_type: str,
+) -> Optional[str]:
+    """Fingerprint each scored fold's original source rows, independent of feature order."""
+    runs = result.get("split_results") or []
+    try:
+        if expected == 1 and len(runs) <= 1:
+            # Some top-level holdout results retain only their nested fold's split
+            # artifact, others (tuned LightGBM) retain the pre-refit split at the root.
+            positions = _validation_indices(result)
+            if positions is None and runs:
+                positions = _validation_indices(runs[0])
+            partitions = [positions]
+        else:
+            partitions = [_validation_indices(run) for run in runs]
+        if len(partitions) != expected or not all(partitions):
+            return None
+        # A metric can silently exclude missing targets or nonfinite predictions.
+        # Assignment identities alone then describe a larger cohort than the score.
+        if [len(positions) for positions in partitions] != sample_counts:
+            return None
+
+        path = _agent_storage_path(result.get("candidate_train_csv") or train_csv)
+        backend = result.get("backend_name")
+        columns = {QSAR_ROW_ID_COLUMN, "smiles", smiles_column, *target_columns}
+        with S3.open(path, "r") as handle:
+            frame = pd.read_csv(handle, usecols=lambda name: name in columns)
+        if backend == "chemprop" or path == _agent_storage_path(train_csv):
+            # The graph adapter validates every input row and preserves raw CSV order.
+            frame[QSAR_ROW_ID_COLUMN] = range(len(frame))
+        elif QSAR_ROW_ID_COLUMN not in frame:
+            # Legacy prepared tables have no original row ID. Positional evidence
+            # is usable only if the input molecule and endpoint sequence is intact.
+            with S3.open(_agent_storage_path(train_csv), "r") as handle:
+                source = pd.read_csv(handle, usecols=lambda name: name in columns)
+            source_smiles = smiles_column if smiles_column in source else "smiles"
+            prepared_smiles = smiles_column if smiles_column in frame else "smiles"
+            reference = source[[source_smiles, *target_columns]].copy()
+            reference.columns = [prepared_smiles, *target_columns]
+            if not reference.equals(frame[reference.columns]):
+                return None
+            frame[QSAR_ROW_ID_COLUMN] = range(len(frame))
+
+        if backend == "tabicl":
+            frame = _clean_split_source_target_for_task(
+                frame, target_column=target_columns[0], task_type=task_type
+            )
+        ids = frame[QSAR_ROW_ID_COLUMN]
+        if not pd.api.types.is_integer_dtype(ids) or not ids.is_unique or ids.min() < 0:
+            return None
+        folds = [sorted(ids.iloc[positions].tolist()) for positions in partitions]
+        return hashlib.sha256(json.dumps(folds, separators=(",", ":")).encode()).hexdigest()
+    except (OSError, ValueError, IndexError, KeyError, TypeError) as exc:
+        logger.info("Validation row assignments could not be verified: %s", exc)
+        return None
+
+
+def _selection_direction(metric: str) -> str:
+    return "minimize" if metric in {"rmse", "mae"} else "maximize"
 
 
 def _benchmark_dataset_token(train_csv: str) -> str:
@@ -168,21 +306,16 @@ class BenchmarkToolkit(Toolkit):
         requested_backends: Optional[List[str]],
     ) -> List[str]:
         backends = self.training_toolkit.backend_mapping()
-        available: List[str] = []
-        if backends["chemprop"].is_available():
-            available.append("chemprop")
-        if (
-            backends["lightgbm"].is_available()
-            and task_type == "regression"
-            and len(target_columns) == 1
-        ):
-            available.append("lightgbm")
-        if (
-            backends["tabicl"].is_available()
-            and task_type == "regression"
-            and len(target_columns) == 1
-        ):
-            available.append("tabicl")
+        available = [
+            name
+            for name in ("chemprop", "lightgbm", "tabicl")
+            if task_type in BACKEND_CAPABILITIES[name].supported_task_types
+            and (
+                len(target_columns) == 1
+                or task_type in BACKEND_CAPABILITIES[name].multi_target_task_types
+            )
+            and backends[name].is_available()
+        ]
 
         if requested_backends:
             filtered = [name for name in requested_backends if name in available]
@@ -282,8 +415,9 @@ class BenchmarkToolkit(Toolkit):
         smiles_column: str,
         target_columns: List[str],
         candidate_dir: Path,
-        campaign_seed_policy: Dict[str, Any],
         validation: ValidationConfig,
+        endpoint: Optional[Dict[str, Any]] = None,
+        selection_metric: Optional[str] = None,
         compute: ComputeConfig,
         agent: Agent,
         bundle_dir: Optional[str] = None,
@@ -299,17 +433,21 @@ class BenchmarkToolkit(Toolkit):
             if backend_name == "chemprop"
             else GeneratedRepresentation(name=candidate["representation_name"])
         )
-        seed = campaign_seed_policy.get("model_seed")
-        candidate_validation = validation
-        if isinstance(validation, StandardQsarValidation) and seed is not None:
-            candidate_validation = StandardQsarValidation(seed=int(seed))
+        objective = None
+        if backend_name == "lightgbm" and selection_metric:
+            objective = TuningObjective(
+                metric=selection_metric,
+                direction=_selection_direction(selection_metric),
+                subset="all",
+            )
         training_request = QsariaTrainingRequest(
             smiles_column=smiles_column,
             target_columns=list(target_columns),
             task_type=task_type,
             representation=representation,
-            validation=candidate_validation,
-            tuning=TuningConfig(enabled=backend_name != "tabicl"),
+            validation=validation,
+            **(endpoint or {}),
+            tuning=TuningConfig(enabled=backend_name != "tabicl", objective=objective),
             compute=compute,
             backend=backend,
         )
@@ -348,6 +486,7 @@ class BenchmarkToolkit(Toolkit):
         target_columns: List[str],
         training_profile: str,
         campaign_seed_policy: Dict[str, Any],
+        endpoint: Dict[str, Any],
         agent: Agent,
     ) -> Dict[str, Any]:
         temporary_model_id = f"{candidate['candidate_id']}_session"
@@ -385,6 +524,7 @@ class BenchmarkToolkit(Toolkit):
             source=result.get("candidate_train_csv") or result.get("train_csv"),
             known_metrics=metrics_payload if isinstance(metrics_payload, dict) else {},
             training_data_summary={
+                **endpoint,
                 "workflow_kind": "benchmark",
                 "candidate_id": candidate["candidate_id"],
                 "representation_name": candidate["representation_name"],
@@ -548,6 +688,7 @@ class BenchmarkToolkit(Toolkit):
                 }
             )
         return {
+            **{key: value for key, value in row.items() if key.startswith("selection_")},
             "candidate_id": row.get("candidate_id"),
             "model_id": row.get("model_id"),
             "backend_name": row.get("backend"),
@@ -659,6 +800,7 @@ class BenchmarkToolkit(Toolkit):
         candidate_rows: List[Dict[str, Any]],
         candidate_results: List[Dict[str, Any]],
         recommendations: Dict[str, Optional[str]],
+        selection_comparability: Optional[str] = None,
         campaign_seed_policy: Dict[str, Any],
     ) -> str:
         lines: List[str] = []
@@ -714,7 +856,34 @@ class BenchmarkToolkit(Toolkit):
         classification_rows = any(
             row.get("random_balanced_accuracy") is not None for row in candidate_rows
         )
-        if classification_rows:
+        if candidate_rows and candidate_rows[0].get("selection_metric"):
+            metric = candidate_rows[0]["selection_metric"]
+            direction = candidate_rows[0]["selection_direction"]
+            lines.append(
+                f"Primary metric: {metric} ({direction}), averaged over validation splits."
+            )
+            lines.append("")
+            lines.append("| Candidate | Validation score | Scored / expected splits |")
+            lines.append("|---|---:|---:|")
+            for row in candidate_rows:
+                score = row["selection_score"]
+                display = "unavailable" if score is None else f"{score:.6g}"
+                lines.append(
+                    f"| {row['candidate_id']} | {display} | {row['selection_scored_splits']} / {row['selection_expected_splits']} |"
+                )
+            if not recommendations.get("best_overall_candidate"):
+                lines.append("")
+                if selection_comparability == "different_validation_rows":
+                    lines.append(
+                        "Candidates were scored on different validation rows. No winner was selected."
+                    )
+                elif selection_comparability == "unverified_validation_rows":
+                    lines.append(
+                        "The identities or scored counts of validation rows could not be verified. No winner was selected."
+                    )
+                else:
+                    lines.append("There is no unique winner on the requested validation metric.")
+        elif classification_rows:
             lines.append(
                 "| candidate_id | backend | representation | hardest_split | hardest_balanced_accuracy | random_balanced_accuracy | roc_auc | f1_macro | train_time_s | status |"
             )
@@ -792,7 +961,7 @@ class BenchmarkToolkit(Toolkit):
                     + " |"
                 )
         lines.append("")
-        lines.append("## Split-by-split comparative analysis")
+        lines.append("## Split-by-split test metrics")
         lines.append("")
         for item in candidate_results:
             lines.append(f"### {item['candidate_id']}")
@@ -851,7 +1020,20 @@ class BenchmarkToolkit(Toolkit):
         requested_backends = list(request.backends)
         requested_tabicl_variants = list(request.tabicl_candidate_variants)
         include_candidate_variants = request.include_candidate_variants
-        validation_strategy = canonical_validation_strategy(request.validation)
+        selection_metric = request.selection_metric
+        selection_direction = _selection_direction(selection_metric) if selection_metric else None
+        endpoint = request.model_dump(
+            include={"unit", "absolute_error_tolerance", "scorecard_presentation"},
+            exclude_none=True,
+        )
+        # The policy resolver deterministically derives every fold seed from this base.
+        # Replay the same base in each candidate's public training request.
+        seed = request.validation.seed
+        if seed is None:
+            seed = secrets.randbelow(SEED_MAX - SEED_MIN + 1) + SEED_MIN
+        effective_seed = max(SEED_MIN, min(SEED_MAX, seed))
+        validation = request.validation.model_copy(update={"seed": effective_seed})
+        validation_strategy = canonical_validation_strategy(validation)
 
         compute_payload = self._resolve_compute_profile()
         effective_training_profile = (
@@ -864,10 +1046,28 @@ class BenchmarkToolkit(Toolkit):
             validation_strategy=validation_strategy,
             training_profile=effective_training_profile,
             seed_policy_mode="generated_per_benchmark_campaign",
+            base_seed=effective_seed,
         )
         benchmark_protocol = protocol_policy["protocol"]
         effective_include_candidate_variants = include_candidate_variants
         campaign_seed_policy = protocol_policy["seed_policy"]
+        campaign_seed_policy.update(campaign_seed=effective_seed, shared_across_candidates=True)
+        if request.validation.seed is None:
+            campaign_seed_policy.update(
+                mode="generated_per_benchmark_campaign",
+                reproducibility_note="One generated campaign seed determines each candidate’s validation splits.",
+            )
+        campaign_seed_policy["reporting_text"] = seed_policy_reporting_text(campaign_seed_policy)
+        selection_policy = (
+            {
+                "selection_metric": selection_metric,
+                "selection_direction": selection_direction,
+                "selection_partition": "validation",
+                "selection_aggregation": "mean_over_planned_validation_splits",
+            }
+            if selection_metric
+            else {}
+        )
 
         candidates = self._expand_candidates(
             task_type=task_type,
@@ -908,8 +1108,9 @@ class BenchmarkToolkit(Toolkit):
                     smiles_column=smiles_column,
                     target_columns=target_columns,
                     candidate_dir=candidate_dir,
-                    campaign_seed_policy=campaign_seed_policy,
-                    validation=request.validation,
+                    validation=validation,
+                    endpoint=endpoint,
+                    selection_metric=selection_metric,
                     compute=request.compute,
                     agent=agent,
                     bundle_dir=bundle_dir,
@@ -934,6 +1135,7 @@ class BenchmarkToolkit(Toolkit):
                 target_columns=target_columns,
                 training_profile=effective_training_profile,
                 campaign_seed_policy=campaign_seed_policy,
+                endpoint=endpoint,
                 agent=agent,
             )
             result["candidate_id"] = candidate["candidate_id"]
@@ -946,6 +1148,24 @@ class BenchmarkToolkit(Toolkit):
                 persisted=persisted,
                 benchmark_protocol=benchmark_protocol,
             )
+            if selection_metric:
+                candidate_row.update(selection_policy)
+                expected = len(protocol_policy["split_runs"])
+                evidence = _validation_evidence(result)
+                candidate_row.update(_validation_score(evidence, selection_metric, expected))
+                candidate_row["selection_validation_rows_digest"] = (
+                    _validation_rows_digest(
+                        evidence,
+                        expected=expected,
+                        sample_counts=candidate_row["selection_sample_counts"],
+                        train_csv=train_csv,
+                        smiles_column=smiles_column,
+                        target_columns=target_columns,
+                        task_type=task_type,
+                    )
+                    if candidate_row["selection_score"] is not None
+                    else None
+                )
             candidate_rows.append(candidate_row)
             compact_candidate_results.append(
                 self._compact_candidate_result(
@@ -973,8 +1193,53 @@ class BenchmarkToolkit(Toolkit):
                 }
             )
 
-        ranked_rows = self._rank_summary_rows(candidate_rows)
-        recommendations = self._resolve_recommendations(ranked_rows)
+        if selection_metric:
+            ranked_rows = sorted(
+                candidate_rows,
+                key=lambda row: (
+                    row["selection_score"] is None,
+                    (row["selection_score"] or 0.0)
+                    * (1 if selection_direction == "minimize" else -1),
+                    row["candidate_id"],
+                ),
+            )
+            scored = [row for row in ranked_rows if row["selection_score"] is not None]
+            winners = [
+                row["candidate_id"]
+                for row in scored
+                if row["selection_score"] == scored[0]["selection_score"]
+            ]
+            digests = {row["selection_validation_rows_digest"] for row in scored}
+            if len(digests - {None}) > 1:
+                comparability = "different_validation_rows"
+            elif None in digests:
+                comparability = "unverified_validation_rows"
+            elif len(scored) > 1:
+                comparability = "verified"
+            else:
+                comparability = "not_applicable"
+            if comparability in {"different_validation_rows", "unverified_validation_rows"}:
+                winners = []
+                status = "incomparable"
+                ranked_rows = sorted(candidate_rows, key=lambda row: row["candidate_id"])
+            elif len(winners) == 1:
+                status = "selected"
+            else:
+                status = "tied" if winners else "unavailable"
+            winner = winners[0] if status == "selected" else None
+            selection_policy["selection_status"] = status
+            selection_policy["selection_comparability"] = comparability
+            selection_policy["tied_candidates"] = winners if len(winners) > 1 else []
+            recommendations = {
+                "best_overall_candidate": winner,
+                "recommended_candidate_for_followup": winner,
+                "best_hardest_split_candidate": None,
+                "best_stability_candidate": None,
+                "best_fast_candidate": None,
+            }
+        else:
+            ranked_rows = self._rank_summary_rows(candidate_rows)
+            recommendations = self._resolve_recommendations(ranked_rows)
         feature_cache = {
             "feature_cache_dir": str(campaign_root / "feature_cache"),
             "cache_hits": sum(int(row.get("feature_cache_hits") or 0) for row in candidate_rows),
@@ -995,12 +1260,15 @@ class BenchmarkToolkit(Toolkit):
                 candidate_rows=ranked_rows,
                 candidate_results=candidate_results,
                 recommendations=recommendations,
+                selection_comparability=selection_policy.get("selection_comparability"),
                 campaign_seed_policy=campaign_seed_policy,
             )
         )
 
         benchmark_summary = {
             "workflow_kind": "benchmark",
+            **endpoint,
+            **selection_policy,
             "validation_protocol": benchmark_protocol,
             "train_csv": train_csv,
             "task_type": task_type,
@@ -1036,6 +1304,8 @@ class BenchmarkToolkit(Toolkit):
 
         return {
             "workflow_kind": "benchmark",
+            **endpoint,
+            **selection_policy,
             "validation_protocol": benchmark_protocol,
             "output_dir": str(campaign_root),
             "campaign_seed_policy": campaign_seed_policy,

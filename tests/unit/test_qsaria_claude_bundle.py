@@ -84,7 +84,7 @@ def test_shared_runtime_validator_passes_without_scientific_writes() -> None:
     result = _run_script("validate_shared_runtime.py")
     assert result.returncode == 0, f"{result.stdout}\n{result.stderr}"
     assert "supported clients: codex_v1, claude_code_v1, claude_science_v1" in result.stdout
-    assert "deterministic tool inventory: 46 synchronous + 7 durable-operation" in result.stdout
+    assert "deterministic tool inventory: 48 synchronous + 7 durable-operation" in result.stdout
     assert "bootstrap persistence writes: none" in result.stdout
 
 
@@ -172,9 +172,11 @@ def test_claude_and_codex_share_exact_role_tool_contracts() -> None:
             "qsaria_create_experiment",
             "qsaria_list_experiments",
             "qsaria_complete_experiment",
+            "qsaria_preview_protocol",
+            "qsaria_search_protocol_papers",
         }
     )
-    assert len(all_tools) == 46
+    assert len(all_tools) == 48
 
 
 def test_specialists_are_sonnet_medium_non_recursive_and_mcp_only() -> None:

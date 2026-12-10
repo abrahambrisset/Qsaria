@@ -30,6 +30,7 @@ tools:
   - mcp__plugin_qsaria-claude-code_qsaria__qsaria_list_artifacts
   - mcp__plugin_qsaria-claude-code_qsaria__qsaria_list_experiments
   - mcp__plugin_qsaria-claude-code_qsaria__qsaria_open_experiment
+  - mcp__plugin_qsaria-claude-code_qsaria__qsaria_preview_protocol
   - mcp__plugin_qsaria-claude-code_qsaria__qsaria_record_handoff
   - mcp__plugin_qsaria-claude-code_qsaria__qsaria_registry_describe_backends
   - mcp__plugin_qsaria-claude-code_qsaria__qsaria_registry_describe_catalog
@@ -44,6 +45,7 @@ tools:
   - mcp__plugin_qsaria-claude-code_qsaria__qsaria_registry_summarize_model
   - mcp__plugin_qsaria-claude-code_qsaria__qsaria_report_build_context
   - mcp__plugin_qsaria-claude-code_qsaria__qsaria_report_save
+  - mcp__plugin_qsaria-claude-code_qsaria__qsaria_search_protocol_papers
   - mcp__plugin_qsaria-claude-code_qsaria__qsaria_training_describe_backend_hyperparameters
   - mcp__plugin_qsaria-claude-code_qsaria__qsaria_training_describe_outlier_analysis
   - mcp__plugin_qsaria-claude-code_qsaria__qsaria_training_describe_qsar_training_environment

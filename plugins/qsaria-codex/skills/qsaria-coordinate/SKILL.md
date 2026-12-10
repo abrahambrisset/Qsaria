@@ -18,6 +18,8 @@ Read [routing.md](references/routing.md), [verification-and-reporting.md](refere
 5. For an explicit `experiment_id`, call `qsaria_open_experiment`. For a new workflow that will write, call `qsaria_create_experiment` only when the first write is required. Model persistence defaults to the durable catalog. Set experiment metadata `persistence_policy=session_only` only when the user explicitly asks not to retain newly trained models.
 6. Keep the report language from the latest user request in the experiment contract.
 
+For a personalized experiment, start with `qsaria_preview_protocol`. Supply the question, endpoint, unit, task type, deployment setting, and any practices explicitly selected by the user. Revise the preview before fitting and pass the accepted `snapshot` as `protocol` to `qsaria_create_experiment`. A public literature query can use `qsaria_search_protocol_papers` when requested. Record accepted papers with their source, rationale, and limitations; only the resolved scientific settings configure the run.
+
 ## Route and supervise
 
 - Delegate only to `qsaria_curation`, `qsaria_training`, `qsaria_registry`, `qsaria_inference`, or `qsaria_report`.
@@ -48,4 +50,4 @@ Read [routing.md](references/routing.md), [verification-and-reporting.md](refere
 - Verify the report against structured artifacts and handoffs. If they disagree, correct the presentation from the higher-trust evidence; do not edit the evidence.
 - Call `qsaria_complete_experiment` only after the final state and blockers are known.
 - Present the Qsaria report first. Then add a clearly separate **Codex analysis** with limitations, contradictions, and actionable recommendations.
-- Perform external research only after Qsaria results exist. Cite every external factual claim and never let external research overwrite Qsaria evidence.
+- Cite external claims and identify whether they motivated the frozen protocol or interpret measured results.

@@ -50,6 +50,8 @@ COORDINATOR_ONLY_TOOLS = {
     "qsaria_create_experiment",
     "qsaria_list_experiments",
     "qsaria_complete_experiment",
+    "qsaria_preview_protocol",
+    "qsaria_search_protocol_papers",
 }
 REPORT_TOOLS = {"qsaria_report_build_context", "qsaria_report_save"}
 OPERATION_TOOLS = {
@@ -333,12 +335,12 @@ def validate_agents(validation: Validation, repo_root: Path) -> None:
         "Qsaria lifecycle/report/operation SPECS differ from the additive contract",
     )
     validation.require(
-        len(scientific_names | synchronous_lifecycle) == 46,
-        "expected the unchanged 46-tool synchronous Qsaria surface",
+        len(scientific_names | synchronous_lifecycle) == 48,
+        "expected the 48-tool synchronous Qsaria surface",
     )
     validation.require(
-        len(scientific_names | lifecycle_names) == 53,
-        "expected 46 synchronous and 7 durable-operation tools",
+        len(scientific_names | lifecycle_names) == 55,
+        "expected 48 synchronous and 7 durable-operation tools",
     )
     expected_domain_by_role = {
         "qsaria_curation": {

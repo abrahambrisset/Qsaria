@@ -14,8 +14,11 @@ from typing import Annotated, Any, Dict, List, Literal, Optional, Union
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 TRAINING_CONTRACT_VERSION = "2.0"
+SEED_MIN = 1
+SEED_MAX = 2_147_483_647
 
 TaskType = Literal["regression", "classification", "multiclass_classification"]
+ProtocolMetric = Literal["rmse", "mae", "r2", "balanced_accuracy", "f1_macro"]
 RepresentationName = Literal[
     "rdkit_all",
     "morgan_only",
@@ -95,6 +98,12 @@ _LIGHTGBM_CLASSIFICATION_TUNING_DIRECTIONS = {
     "recall_macro": "maximize",
     "f1_macro": "maximize",
     "roc_auc": "maximize",
+}
+
+TUNING_METRIC_DIRECTIONS = {
+    **_LIGHTGBM_REGRESSION_TUNING_DIRECTIONS,
+    **_LIGHTGBM_CLASSIFICATION_TUNING_DIRECTIONS,
+    "val_loss": "minimize",
 }
 
 
@@ -473,11 +482,22 @@ BackendConfig = Annotated[
 ]
 
 
+class ScorecardPresentation(StrictContract):
+    """Provenance and presentation of an explicitly selected modeling protocol."""
+
+    audience: Literal["guided", "expert"]
+    metric: ProtocolMetric
+    snapshot_id: str = Field(pattern=r"^[a-f0-9]{64}$")
+
+
 class TrainingRequestBase(StrictContract):
     schema_version: Literal["2.0"] = "2.0"
     smiles_column: str = "smiles"
     target_columns: List[str] = Field(min_length=1)
     task_type: TaskType
+    unit: Optional[str] = Field(default=None, min_length=1, max_length=100)
+    scorecard_presentation: Optional[ScorecardPresentation] = None
+    absolute_error_tolerance: Optional[float] = Field(default=None, ge=0, allow_inf_nan=False)
     representation: RepresentationConfig
     validation: ValidationConfig = Field(default_factory=StandardQsarValidation)
     tuning: TuningConfig = Field(default_factory=TuningConfig)
@@ -487,6 +507,14 @@ class TrainingRequestBase(StrictContract):
         default_factory=ApplicabilityDomainConfig
     )
     compute: ComputeConfig = Field(default_factory=ComputeConfig)
+
+    @model_validator(mode="after")
+    def _validate_tolerance(self) -> "TrainingRequestBase":
+        if self.absolute_error_tolerance is not None and (
+            self.task_type != "regression" or len(self.target_columns) != 1
+        ):
+            raise ValueError("absolute_error_tolerance requires a single regression target.")
+        return self
 
     @field_validator("smiles_column")
     @classmethod
@@ -661,6 +689,9 @@ class QsariaBenchmarkRequest(StrictContract):
     smiles_column: str = "smiles"
     target_columns: List[str] = Field(min_length=1)
     task_type: TaskType
+    selection_metric: Optional[ProtocolMetric] = None
+    unit: Optional[str] = Field(default=None, min_length=1, max_length=100)
+    absolute_error_tolerance: Optional[float] = Field(default=None, ge=0, allow_inf_nan=False)
     backends: List[Literal["chemprop", "lightgbm", "tabicl"]] = Field(
         default_factory=lambda: ["chemprop", "lightgbm", "tabicl"]
     )
@@ -669,6 +700,21 @@ class QsariaBenchmarkRequest(StrictContract):
     validation: ValidationConfig = Field(default_factory=StandardQsarValidation)
     compute: ComputeConfig = Field(default_factory=ComputeConfig)
     benchmark_requested: Literal[True] = True
+    scorecard_presentation: Optional[ScorecardPresentation] = None
+
+    @model_validator(mode="after")
+    def _validate_scientific_endpoint(self) -> "QsariaBenchmarkRequest":
+        if self.absolute_error_tolerance is not None and (
+            self.task_type != "regression" or len(self.target_columns) != 1
+        ):
+            raise ValueError("absolute_error_tolerance requires a single regression target.")
+        if self.selection_metric is not None:
+            regression_metric = self.selection_metric in {"mae", "rmse", "r2"}
+            if regression_metric != (self.task_type == "regression"):
+                raise ValueError(
+                    f"selection_metric {self.selection_metric!r} is incompatible with {self.task_type}."
+                )
+        return self
 
     @field_validator("backends")
     @classmethod
@@ -726,6 +772,7 @@ class BackendRunBase(StrictContract):
 
 
 class LightGBMRunRequest(BackendRunBase):
+    absolute_error_tolerance: Optional[float] = Field(default=None, ge=0, allow_inf_nan=False)
     backend: Literal["lightgbm"] = "lightgbm"
     feature_columns: Optional[List[str]] = None
     categorical_feature_columns: List[str] = Field(default_factory=list)
@@ -816,6 +863,7 @@ class ChempropRunRequest(BackendRunBase):
 
 
 class TabICLRunRequest(BackendRunBase):
+    absolute_error_tolerance: Optional[float] = Field(default=None, ge=0, allow_inf_nan=False)
     backend: Literal["tabicl"] = "tabicl"
     n_estimators: Optional[int] = Field(default=None, ge=1)
     norm_methods: Optional[List[TabICLNormMethod]] = None

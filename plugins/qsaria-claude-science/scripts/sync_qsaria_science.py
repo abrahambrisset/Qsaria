@@ -185,7 +185,7 @@ def build_compatibility() -> dict[str, Any]:
         },
         "operation_contract": {
             "schema_version": "1.0",
-            "synchronous_tools": 46,
+            "synchronous_tools": 48,
             "durable_operation_tools": 7,
             "poll_interval_seconds": 20,
             "cancellation": False,

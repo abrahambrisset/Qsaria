@@ -21,4 +21,4 @@ These invariants apply to the Claude Code coordinator and all five specialists.
 - One eligible technical agent failure permits one bounded coordinator recovery mission using no broader MCP surface than that role's allowlist.
 - Report runs at most once and only at the end of a scientific workflow needing a user-facing report. Simple inspection and catalog lookup skip it.
 - Report returns only `completed`, `partial`, or `terminal_failure`. A successful or partial Report claims exactly the saved report artifact.
-- Structured facts and artifacts contain Qsaria evidence. Claude's independent analysis is separate and may add cited external research only after results exist.
+- User-requested pre-run paper searches may supply cited rationale and limitations in the accepted modeling protocol. Report scientific conclusions from measured run evidence.

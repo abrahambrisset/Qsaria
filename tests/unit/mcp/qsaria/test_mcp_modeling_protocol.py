@@ -1,0 +1,130 @@
+"""Protocol preview, replay, and scientific dispatch at the public MCP boundary."""
+
+import asyncio
+
+import pytest
+
+from cs_copilot.mcp.errors import MCPToolError
+from cs_copilot.mcp.qsaria.adapter import apply_experiment_protocol, build_qsaria_tool
+from cs_copilot.mcp.qsaria.experiments import ExperimentManager
+from cs_copilot.mcp.qsaria.facade import ExperimentFacade
+from cs_copilot.mcp.tool_specs.qsaria import SPECS
+from cs_copilot.tools.prediction.qsar_contracts import LightGBMTrainingRequest
+
+
+def _fields():
+    return {
+        "question": "Estimate aqueous solubility",
+        "endpoint": "logS",
+        "unit": "log(mol/L)",
+        "task_type": "regression",
+        "deployment": "new scaffolds",
+        "validation": {"kind": "holdout", "split_family": "scaffold"},
+        "tolerance": 0.5,
+    }
+
+
+def test_preview_revision_freezes_the_accepted_snapshot(tmp_path, monkeypatch):
+    facade = ExperimentFacade(ExperimentManager(tmp_path))
+    practice = {
+        "rule_id": "lab-solubility",
+        "scope": {"endpoint": "logS"},
+        "settings": {"metric": "mae"},
+        "rationale": "Our instrument budget is expressed as absolute error.",
+    }
+    lookup = []
+    monkeypatch.setattr(
+        "cs_copilot.tools.prediction.protocol_literature.search_papers",
+        lambda query, limit: lookup.append(query) or {"papers": []},
+    )
+    draft = facade.preview_protocol(_fields(), practices=[practice])["snapshot"]
+    updated = facade.preview_protocol({"audience": "guided"}, previous_snapshot=draft)["snapshot"]
+    assert updated["parent_snapshot_id"] == draft["snapshot_id"]
+    assert updated["protocol"]["metric"] == "mae"
+    assert facade.list() == []
+    created = facade.create("Estimate solubility", protocol=updated)
+    reopened = ExperimentFacade(ExperimentManager(tmp_path))
+    assert reopened.open(created["experiment_id"])["modeling_protocol"] == updated
+    report = reopened.report_build_context(created["experiment_id"])
+    assert report["experiment"]["modeling_protocol"] == updated
+    assert "mae" in report["protocol_summary"]
+    assert lookup == []
+    assert facade.search_protocol_papers("aqueous solubility", limit=3) == {"papers": []}
+    assert lookup == ["aqueous solubility"]
+
+
+def test_conflicting_request_does_not_change_experiment(tmp_path):
+    facade = ExperimentFacade(ExperimentManager(tmp_path))
+    state = facade.create("Solubility", protocol=_fields())
+    spec = next(s for s in SPECS if s.method == "train_lightgbm_model")
+
+    class Recorder:
+        def train_lightgbm_model(
+            self, train_csv, request: LightGBMTrainingRequest, output_dir, bundle_dir
+        ):
+            return {"used": LightGBMTrainingRequest.model_validate(request).model_dump(mode="json")}
+
+    tool = build_qsaria_tool(spec, Recorder(), facade.manager)
+    args = {"experiment_id": state["experiment_id"], "train_csv": str(tmp_path / "data.csv")}
+    (tmp_path / "data.csv").write_text("smiles,logS\nCC,0\n")
+    with pytest.raises(MCPToolError, match="endpoint"):
+        asyncio.run(tool(**args, request={"task_type": "regression", "target_columns": ["other"]}))
+    assert facade.get_state(state["experiment_id"]) == state
+    result = asyncio.run(
+        tool(**args, request={"target_columns": ["logS"], "task_type": "regression"})
+    )
+    effective = result["used"]
+    assert effective["validation"]["split_family"] == "scaffold"
+    assert effective["unit"] == _fields()["unit"]
+    assert effective["absolute_error_tolerance"] == 0.5
+    assert (
+        effective["scorecard_presentation"]["snapshot_id"]
+        == state["modeling_protocol"]["snapshot_id"]
+    )
+
+
+def test_explicit_protocol_controls_benchmark_and_external_scoring(tmp_path):
+    facade = ExperimentFacade(ExperimentManager(tmp_path))
+    plan = facade.preview_protocol(
+        {**_fields(), "metric": "mae"},
+        request={
+            "backend": {"name": "lightgbm"},
+            "representation": {"kind": "generated", "name": "rdkit_all"},
+            "tuning": {"enabled": False},
+        },
+    )
+    assert plan["request"]["backend"] == {"name": "lightgbm"}
+    assert plan["request"]["tuning"]["enabled"] is False
+    assert plan["request"]["validation"]["split_family"] == "scaffold"
+    state = facade.create("Solubility", protocol=plan["snapshot"])
+    from_snapshot = facade.preview_protocol(
+        {}, previous_snapshot=state["modeling_protocol"], request={}, benchmark=True
+    )
+    assert from_snapshot["snapshot"] == plan["snapshot"]
+    score_call = {"request": {"target_columns": ["logS"], "task_type": "regression"}}
+    benchmark = next(s for s in SPECS if s.method == "benchmark_qsar_models")
+    apply_experiment_protocol(benchmark, state, score_call)
+    assert score_call["request"] == from_snapshot["request"]
+    assert score_call["request"]["selection_metric"] == "mae"
+    inference = next(s for s in SPECS if s.method == "evaluate_model_on_dataset")
+    eval_args = {}
+    apply_experiment_protocol(inference, state, eval_args)
+    assert eval_args["absolute_error_tolerance"] == 0.5
+    assert eval_args["target_columns"] == ["logS"]
+    assert eval_args["protocol_endpoint"] == "logS"
+    assert eval_args["protocol_task_type"] == "regression"
+    assert eval_args["unit"] == _fields()["unit"]
+    assert eval_args["scorecard_presentation"]["metric"] == "mae"
+    with pytest.raises(ValueError, match="endpoint"):
+        apply_experiment_protocol(inference, state, {"target_columns": ["logP"]})
+
+
+def test_tampered_or_unspecified_protocol_cannot_be_frozen(tmp_path):
+    facade = ExperimentFacade(ExperimentManager(tmp_path))
+    snapshot = facade.preview_protocol(_fields())["snapshot"]
+    snapshot["protocol"]["endpoint"] = "edited"
+    with pytest.raises(ValueError):
+        facade.create("Solubility", protocol=snapshot)
+    with pytest.raises(ValueError, match="protocol is required"):
+        facade.create("Solubility", practices=[{"rule_id": "lab"}])
+    assert facade.list() == []

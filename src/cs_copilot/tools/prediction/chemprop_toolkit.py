@@ -79,8 +79,8 @@ from .training_orchestration import (
     build_classification_prediction_frame,
     build_cross_validation_artifacts,
     build_training_plots_if_possible,
+    classification_metrics_from_prediction_frame,
     collect_training_bundle_files,
-    compute_classification_metrics,
     compute_regression_metrics,
     decode_classification_labels,
     is_classification_task,
@@ -591,6 +591,7 @@ class ChempropToolkit(Toolkit):
         task: PredictionTaskSpec,
         splits_file: Optional[str],
         model_path: Optional[str],
+        absolute_error_tolerance: Optional[float] = None,
     ) -> Dict[str, Any]:
         target_columns = list(task.target_columns or [])
         target_column = target_columns[0] if target_columns else None
@@ -696,7 +697,6 @@ class ChempropToolkit(Toolkit):
             y_true = decode_classification_labels(
                 true_codes.fillna(-1).astype(int).tolist(), class_labels
             )
-            y_pred = decode_classification_labels(predicted_codes.tolist(), class_labels)
             normalized = pd.DataFrame(
                 {
                     "source_row_index": validation_indices,
@@ -720,11 +720,11 @@ class ChempropToolkit(Toolkit):
                 ],
                 axis=1,
             )
-            metric_values = compute_classification_metrics(
-                pd.Series(y_true),
-                pd.Series(y_pred),
+            metric_values = classification_metrics_from_prediction_frame(
+                normalized,
+                true_column=f"{target_column}_true",
+                prediction_column="prediction",
                 class_labels=class_labels,
-                positive_scores=positive_probability,
                 target_column=target_column,
             )
         else:
@@ -748,6 +748,7 @@ class ChempropToolkit(Toolkit):
                 y_true,
                 y_pred,
                 target_column=target_column,
+                absolute_error_tolerance=absolute_error_tolerance,
             )
 
         target_metrics: Dict[str, Any] = {target_column: metric_values}
@@ -781,7 +782,6 @@ class ChempropToolkit(Toolkit):
                 extra_true = decode_classification_labels(
                     extra_true_codes.fillna(-1).astype(int).tolist(), extra_labels
                 )
-                extra_pred = decode_classification_labels(extra_codes.tolist(), extra_labels)
                 normalized[f"{extra_target}_true"] = extra_true
                 normalized = pd.concat(
                     [
@@ -796,12 +796,13 @@ class ChempropToolkit(Toolkit):
                     ],
                     axis=1,
                 )
-                target_metrics[extra_target] = compute_classification_metrics(
-                    pd.Series(extra_true),
-                    pd.Series(extra_pred),
+                target_metrics[extra_target] = classification_metrics_from_prediction_frame(
+                    normalized,
+                    true_column=f"{extra_target}_true",
+                    prediction_column=f"{extra_target}_prediction",
                     class_labels=extra_labels,
-                    positive_scores=extra_probability,
                     target_column=extra_target,
+                    primary_target=False,
                 )
             else:
                 extra_true = pd.to_numeric(actual[extra_target], errors="coerce")
@@ -994,6 +995,7 @@ class ChempropToolkit(Toolkit):
                 "data_seed",
                 "validation_protocol",
                 "validation_strategy",
+                "absolute_error_tolerance",
                 "seed_policy",
                 "final_refit",
             }
@@ -1025,6 +1027,7 @@ class ChempropToolkit(Toolkit):
                 output_dir=output_dir,
                 task=task,
                 splits_file=chemprop_input["chemprop_splits_file"],
+                absolute_error_tolerance=train_args.get("absolute_error_tolerance"),
             )
         )
         if train_args.get("final_refit") and not result.get("metrics"):
@@ -1048,6 +1051,7 @@ class ChempropToolkit(Toolkit):
             task=task,
             splits_file=chemprop_input["chemprop_splits_file"],
             model_path=result.get("best_model_path") or result.get("model_path"),
+            absolute_error_tolerance=train_args.get("absolute_error_tolerance"),
         )
         if validation_predictions:
             result["validation_predictions_path"] = validation_predictions[
@@ -1352,6 +1356,7 @@ class ChempropToolkit(Toolkit):
                     "data_seed",
                     "validation_protocol",
                     "validation_strategy",
+                    "absolute_error_tolerance",
                     "seed_policy",
                     "final_refit",
                 }
@@ -1870,6 +1875,7 @@ class ChempropToolkit(Toolkit):
         output_dir: str,
         task: PredictionTaskSpec,
         splits_file: Optional[str] = None,
+        absolute_error_tolerance: Optional[float] = None,
     ) -> Dict[str, Any]:
         output_path = Path(output_dir).expanduser()
         target_column = task.target_columns[0] if task.target_columns else None
@@ -1940,11 +1946,11 @@ class ChempropToolkit(Toolkit):
                     )
                 except Exception:
                     class_labels = None
-            metric_values = compute_classification_metrics(
-                actual_values,
-                predicted_values,
+            metric_values = classification_metrics_from_prediction_frame(
+                predictions.assign(__observed=actual_values, __predicted=predicted_values),
+                true_column="__observed",
+                prediction_column="__predicted",
                 class_labels=class_labels,
-                positive_scores=predictions.get("positive_probability"),
                 target_column=target_column,
             )
         else:
@@ -1952,6 +1958,7 @@ class ChempropToolkit(Toolkit):
                 pd.to_numeric(actual_values, errors="coerce"),
                 pd.to_numeric(predicted_values, errors="coerce"),
                 target_column=target_column,
+                absolute_error_tolerance=absolute_error_tolerance,
             )
         if not metric_values:
             return {}
@@ -1962,14 +1969,15 @@ class ChempropToolkit(Toolkit):
             if true_col not in predictions.columns or pred_col not in predictions.columns:
                 continue
             if is_classification:
-                target_metrics[extra_target] = compute_classification_metrics(
-                    predictions[true_col],
-                    predictions[pred_col],
+                target_metrics[extra_target] = classification_metrics_from_prediction_frame(
+                    predictions,
+                    true_column=true_col,
+                    prediction_column=pred_col,
                     class_labels=(classification_targets.get(extra_target) or {}).get(
                         "class_labels"
                     ),
-                    positive_scores=predictions.get(f"{extra_target}_positive_probability"),
                     target_column=extra_target,
+                    primary_target=False,
                 )
             else:
                 target_metrics[extra_target] = compute_regression_metrics(
@@ -2578,6 +2586,10 @@ class ChempropToolkit(Toolkit):
                 cross_validation_artifacts = build_cross_validation_artifacts(
                     split_results=split_results,
                     output_dir=root_output_path / "cross_validation",
+                    task_type=task.task_type,
+                    absolute_error_tolerance=training_policy["resolved_parameters"].get(
+                        "absolute_error_tolerance"
+                    ),
                     target_column=task.target_columns[0],
                 )
             if is_cv_protocol and protocol_policy.get("final_refit", True):

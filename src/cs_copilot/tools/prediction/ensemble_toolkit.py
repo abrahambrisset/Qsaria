@@ -29,6 +29,7 @@ from .qsar_training_policy import project_now, safe_slug
 from .tabicl_backend import TabICLBackend
 from .training_orchestration import (
     compute_classification_metrics,
+    compute_regression_metrics,
     is_classification_task,
     is_multiclass_task,
 )
@@ -293,21 +294,6 @@ def _sort_score(evidence: Dict[str, Any]) -> tuple[float, float, float, float]:
     }.get(str(evidence.get("status") or "").lower(), 0.0)
     ablation_penalty = -0.5 if evidence.get("is_ablation") else 0.0
     return (tier_weight, metric if metric is not None else -999.0, status_weight, ablation_penalty)
-
-
-def _metrics(y_true: pd.Series, y_pred: pd.Series) -> Dict[str, float]:
-    truth = pd.to_numeric(y_true, errors="coerce")
-    pred = pd.to_numeric(y_pred, errors="coerce")
-    mask = truth.notna() & pred.notna()
-    truth = truth[mask].astype(float)
-    pred = pred[mask].astype(float)
-    residual = pred - truth
-    mse = float((residual**2).mean())
-    mae = float(residual.abs().mean())
-    rmse = float(math.sqrt(mse))
-    denom = float(((truth - truth.mean()) ** 2).sum())
-    r2 = float(1.0 - float((residual**2).sum()) / denom) if denom > 0 else float("nan")
-    return {"n": int(mask.sum()), "r2": r2, "rmse": rmse, "mae": mae, "mse": mse}
 
 
 def _task_compatible(record_task_type: str, requested_task_type: str) -> bool:
@@ -864,12 +850,19 @@ class EnsembleToolkit(Toolkit):
         metrics_rows = []
         task_is_classification = is_classification_task(record.task.task_type)
         if task_is_classification:
+            labels = ensemble_payload.get("class_labels") or None
             for column in prediction_columns:
+                component = column.removeprefix("prediction_")
                 metrics_rows.append(
                     {
-                        "model": column.removeprefix("prediction_"),
+                        "model": component,
                         **compute_classification_metrics(
-                            source[target_column], predictions[column]
+                            source[target_column],
+                            predictions[column],
+                            class_labels=labels,
+                            positive_probabilities=predictions.get(
+                                f"positive_probability_{component}"
+                            ),
                         ),
                     }
                 )
@@ -879,7 +872,8 @@ class EnsembleToolkit(Toolkit):
                     **compute_classification_metrics(
                         source[target_column],
                         predictions["ensemble_prediction_class"],
-                        positive_scores=predictions.get("positive_probability"),
+                        class_labels=labels,
+                        positive_probabilities=predictions.get("positive_probability"),
                     ),
                 }
             )
@@ -888,13 +882,15 @@ class EnsembleToolkit(Toolkit):
                 metrics_rows.append(
                     {
                         "model": column.removeprefix("prediction_"),
-                        **_metrics(source[target_column], predictions[column]),
+                        **compute_regression_metrics(source[target_column], predictions[column]),
                     }
                 )
             metrics_rows.append(
                 {
                     "model": "ensemble_median",
-                    **_metrics(source[target_column], predictions["ensemble_prediction_median"]),
+                    **compute_regression_metrics(
+                        source[target_column], predictions["ensemble_prediction_median"]
+                    ),
                 }
             )
         metrics_df = pd.DataFrame(metrics_rows)

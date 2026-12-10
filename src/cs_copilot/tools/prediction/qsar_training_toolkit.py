@@ -37,7 +37,7 @@ from .qsar_contracts import (
     TabICLTrainingRequest,
     canonical_validation_strategy,
 )
-from .qsar_reporting import build_training_reporting_handoff
+from .qsar_reporting import apply_regression_tolerance, build_training_reporting_handoff
 from .qsar_response_compaction import (
     compact_applicability_domain_for_response as _compact_applicability_domain_for_response,
 )
@@ -1382,6 +1382,11 @@ class QSARTrainingToolkit(Toolkit):
             "known_metrics": known_metrics,
             "status": "workflow_demo" if metrics_status == "not_evaluated" else "experimental",
             "training_data_summary": {
+                **{
+                    k: result[k]
+                    for k in ("unit", "absolute_error_tolerance", "scorecard_presentation")
+                    if k in result
+                },
                 "validation_protocol": result.get("validation_protocol"),
                 "validation_strategy_type": result.get("validation_strategy_type"),
                 "validation_strategy": result.get("validation_strategy"),
@@ -1670,6 +1675,10 @@ class QSARTrainingToolkit(Toolkit):
             else None
         )
         backend_resolved_parameters = dict(requested_resolved_parameters)
+        if request.absolute_error_tolerance is not None:
+            backend_resolved_parameters["absolute_error_tolerance"] = (
+                request.absolute_error_tolerance
+            )
         backend_resolved_parameters.pop("feature_cache_dir", None)
         backend_resolved_parameters.pop("feature_n_jobs", None)
 
@@ -1847,6 +1856,17 @@ class QSARTrainingToolkit(Toolkit):
         # report, even when a backend does not echo these inputs verbatim.
         result.setdefault("smiles_column", smiles_column)
         result.setdefault("target_columns", list(normalized_target_columns))
+        if request.unit is not None:
+            result["unit"] = request.unit
+        if request.scorecard_presentation is not None:
+            result["scorecard_presentation"] = request.scorecard_presentation.model_dump()
+        if request.absolute_error_tolerance is not None:
+            result["absolute_error_tolerance"] = request.absolute_error_tolerance
+            apply_regression_tolerance(
+                result,
+                target=normalized_target_columns[0],
+                tolerance=request.absolute_error_tolerance,
+            )
         result["recommended_registry_payload"] = self._recommended_registry_payload(
             backend_name=normalized_backend,
             task_type=task_type,

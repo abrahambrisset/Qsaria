@@ -891,6 +891,10 @@ class TabICLToolkit(Toolkit):
             cross_validation_artifacts = build_cross_validation_artifacts(
                 split_results=split_results,
                 output_dir=root_output_path / "cross_validation",
+                task_type=task.task_type,
+                absolute_error_tolerance=training_policy["resolved_parameters"].get(
+                    "absolute_error_tolerance"
+                ),
                 target_column=target_column,
             )
         if is_cv_protocol and protocol_policy.get("final_refit", True):

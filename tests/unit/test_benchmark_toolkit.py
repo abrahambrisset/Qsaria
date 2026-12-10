@@ -5,6 +5,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pandas as pd
+import pytest
 
 from cs_copilot.tools.prediction import catalog as catalog_module
 from cs_copilot.tools.prediction.benchmark_toolkit import BenchmarkToolkit, _coerce_list
@@ -122,8 +123,7 @@ def test_benchmark_propagates_one_explicit_strategy_to_every_candidate(tmp_path)
             return {"train_csv": kwargs["train_csv"]}
 
     toolkit = BenchmarkToolkit(training_toolkit=_TrainingFacade())
-    validation = RepeatedHoldoutValidation(split_family="scaffold", n_repeats=3)
-    seed_policy = {"split_runs": [{"seed": 42}], "model_seed": 42}
+    validation = RepeatedHoldoutValidation(split_family="scaffold", n_repeats=3, seed=42)
     for backend_name, representation_name in (
         ("chemprop", "molecular_graph"),
         ("lightgbm", "rdkit_all"),
@@ -139,12 +139,12 @@ def test_benchmark_propagates_one_explicit_strategy_to_every_candidate(tmp_path)
             smiles_column="smiles",
             target_columns=["Y"],
             candidate_dir=tmp_path / backend_name,
-            campaign_seed_policy=seed_policy,
             validation=validation,
             compute=ComputeConfig(profile="heavy_validation", allow_heavy_compute=True),
             agent=_fake_agent(),
         )
 
+    assert all(call["request"].tuning.objective is None for call in calls)
     assert [canonical_validation_strategy(call["request"].validation) for call in calls] == [
         canonical_validation_strategy(validation),
         canonical_validation_strategy(validation),
@@ -442,3 +442,204 @@ def test_benchmark_standard_qsar_persists_all_candidates(tmp_path, monkeypatch):
     )
     chemprop_row = leaderboard.loc[leaderboard["candidate_id"] == "chemprop_default"].iloc[0]
     assert chemprop_row["representation"] == "molecular_graph"
+
+
+@pytest.mark.parametrize(
+    ("metric", "task", "scores", "winner", "cohort"),
+    [
+        ("mae", "regression", (0.0, 2.0), "lightgbm_rdkit_all", "matched"),
+        ("rmse", "regression", (1.1, 0.2), "tabicl_rdkit_all", "matched"),
+        ("r2", "regression", (-0.3, -0.7), "lightgbm_rdkit_all", "matched"),
+        ("f1_macro", "classification", (0.6, 0.8), "tabicl_rdkit_all", "matched"),
+        ("balanced_accuracy", "classification", (0.7, 0.5), "lightgbm_rdkit_all", "matched"),
+        ("mae", "regression", (None, float("nan")), None, "matched"),
+        ("mae", "regression", (1.0, 1.0), None, "matched"),
+        ("mae", "regression", (0.0, 2.0), None, "changed_assignment"),
+        ("mae", "regression", (0.0, 2.0), None, "dropped_row"),
+        ("mae", "regression", (0.0, 2.0), None, "missing_assignment"),
+        ("mae", "regression", (0.0, 2.0), None, "partial_score_coverage"),
+    ],
+)
+def test_explicit_campaign_ranks_only_complete_validation_evidence(
+    tmp_path, monkeypatch, metric, task, scores, winner, cohort
+):
+    seed_records = []
+    saved_endpoints = []
+    source = tmp_path / "data.csv"
+    frame = pd.DataFrame({"smiles": ["C", "O", "N", "CC"], "activity": [0, 1, 1, 0]})
+    frame.to_csv(source, index=False)
+
+    class Training:
+        def backend_mapping(self):
+            return {
+                name: SimpleNamespace(is_available=lambda: True)
+                for name in ("chemprop", "lightgbm", "tabicl")
+            }
+
+        def train_qsar_model(self, *, request, **kwargs):
+            seed_records.append(request.validation.seed)
+            first = request.backend.name == "lightgbm"
+            score = scores[0 if first else 1]
+            if first:
+                assert request.tuning.objective.model_dump() == {
+                    "metric": metric,
+                    "direction": "minimize" if metric in {"rmse", "mae"} else "maximize",
+                    "subset": "all",
+                }
+            else:
+                assert request.tuning.objective is None
+            prepared = tmp_path / f"{request.backend.name}.csv"
+            table = frame.assign(__qsar_row_id=range(len(frame)))
+            if not first and cohort == "dropped_row":
+                table = table.iloc[1:]
+            table.to_csv(prepared, index=False)
+            positions = [1, 2] if first else [2, 1]
+            if not first and cohort == "changed_assignment":
+                positions = [0, 2]
+            payload = [] if not first and cohort == "missing_assignment" else [{"val": positions}]
+            assert request.scorecard_presentation.metric == metric
+            if task == "regression":
+                assert request.unit == "logS" and request.absolute_error_tolerance == 0.0
+            # The tuned holdout refit emits test metrics; its validation score
+            # is retained at the top level from the original pre-refit trial.
+            # Real public training compacts away the pre-refit assignment. Its
+            # canonical on-disk summary preserves the original validation rows.
+            summary = prepared.with_suffix(".json")
+            n = 1 if not first and cohort == "partial_score_coverage" else 2
+            summary.write_text(json.dumps({"selection_split_payload": payload}))
+            return {
+                "candidate_train_csv": str(prepared),
+                "summary_path": str(summary),
+                "metrics": {
+                    "validation": {metric: score, "n": n},
+                    "test": {metric: -999 if first else 999},
+                },
+                "split_results": [{"metrics": {"test": {metric: -999 if first else 999}}}],
+                "training_durations": {"total_duration_seconds": 25.0 if first else 0.01},
+            }
+
+    toolkit = BenchmarkToolkit(training_toolkit=Training())
+
+    def persist(*, candidate, endpoint, **kwargs):
+        saved_endpoints.append(endpoint)
+        return {"model_id": candidate["candidate_id"]}
+
+    monkeypatch.setattr(toolkit, "_register_and_persist_candidate", persist)
+    endpoint = {"unit": "logS", "absolute_error_tolerance": 0.0} if task == "regression" else {}
+    selection = toolkit.benchmark_qsar_models(
+        train_csv=str(source),
+        request={
+            "selection_metric": metric,
+            "task_type": task,
+            "target_columns": ["activity"],
+            "validation": {"kind": "holdout"},
+            "backends": ["lightgbm", "tabicl"],
+            "include_candidate_variants": False,
+            "scorecard_presentation": {
+                "audience": "guided",
+                "metric": metric,
+                "snapshot_id": "a" * 64,
+            },
+            **endpoint,
+        },
+        output_dir=str(tmp_path),
+        agent=_fake_agent(),
+    )
+    assert seed_records == [selection["campaign_seed_policy"]["campaign_seed"]] * 2
+    assert all(e["scorecard_presentation"]["metric"] == metric for e in saved_endpoints)
+    assert (
+        selection["best_overall_candidate"]
+        == selection["recommended_candidate_for_followup"]
+        == winner
+    )
+    assert selection["selection_partition"] == "validation"
+    assert selection["selection_direction"] == (
+        "minimize" if metric in {"rmse", "mae"} else "maximize"
+    )
+    assert selection["selection_metric"] == metric
+    status = "selected" if winner else ("tied" if scores[0] is not None else "unavailable")
+    assert selection["selection_status"] == (status if cohort == "matched" else "incomparable")
+    if cohort in {"changed_assignment", "dropped_row"}:
+        assert selection["selection_comparability"] == "different_validation_rows"
+        assert "different validation rows" in Path(selection["report_path"]).read_text()
+    elif cohort in {"missing_assignment", "partial_score_coverage"}:
+        assert selection["selection_comparability"] == "unverified_validation_rows"
+    elif winner:
+        assert selection["selection_comparability"] == "verified"
+    if winner:
+        assert selection["leaderboard"][0]["candidate_id"] == winner
+    assert (
+        json.loads(Path(selection["summary_path"]).read_text())[
+            "recommended_candidate_for_followup"
+        ]
+        == winner
+    )
+
+
+def test_validation_score_requires_every_fold_and_ignores_primary_summary():
+    from cs_copilot.tools.prediction.benchmark_toolkit import _validation_score
+
+    run = {
+        "metrics": {"validation": {"mae": -99}},
+        "split_results": [
+            {"metrics": {"validation": {"mae": 0.0}}},
+            {"selection_validation": {"metrics": {"all": {"mae": 4.0}}}},
+        ],
+    }
+    assert _validation_score(run, "mae", 2)["selection_score"] == 2.0
+    run["split_results"][1] = {"metrics": {"test": {"mae": 1.0}, "train": {"mae": 0.1}}}
+    assert _validation_score(run, "mae", 2)["selection_score"] is None
+
+
+@pytest.mark.parametrize(
+    "task,targets,kwargs",
+    [
+        ("classification", ["Y"], {"selection_metric": "mae"}),
+        ("regression", ["Y"], {"selection_metric": "f1_macro"}),
+        ("regression", ["Y"], {"absolute_error_tolerance": float("inf")}),
+        ("classification", ["Y"], {"absolute_error_tolerance": 1.0}),
+        ("regression", ["Y", "Z"], {"absolute_error_tolerance": 0.1}),
+    ],
+)
+def test_benchmark_rejects_incompatible_endpoint(task, targets, kwargs):
+    with pytest.raises(ValueError):
+        QsariaBenchmarkRequest(task_type=task, target_columns=targets, **kwargs)
+
+
+def test_validation_fingerprint_checks_actual_fold_membership_and_legacy_row_sequence(tmp_path):
+    from cs_copilot.tools.prediction.benchmark_toolkit import _validation_rows_digest
+
+    source = tmp_path / "input.csv"
+    prepared = tmp_path / "features.csv"
+    data = pd.DataFrame({"SMI": ["C", "N", "O", "CC"], "Y": [0.1, None, 0.3, 0.4]})
+    data.to_csv(source, index=False)
+    data.rename(columns={"SMI": "smiles"}).to_csv(prepared, index=False)
+
+    def digest(backend, path, folds):
+        split_results = []
+        for i, indices in enumerate(folds):
+            split_path = tmp_path / f"split_{i}.json"
+            split_path.write_text(json.dumps([{"val": indices}]))
+            split_results.append({"splits_path": str(split_path)})
+        return _validation_rows_digest(
+            {
+                "candidate_train_csv": str(path),
+                "backend_name": backend,
+                "split_results": split_results,
+            },
+            expected=2,
+            sample_counts=[1, 1],
+            train_csv=str(source),
+            smiles_column="SMI",
+            target_columns=["Y"],
+            task_type="regression",
+        )
+
+    graph = digest("chemprop", source, [[2], [3]])
+    assert graph is not None
+    # TabICL first removes the row whose target is missing. Positions 1 and 2
+    # in its filtered matrix correspond to original source rows 2 and 3.
+    assert digest("tabicl", prepared, [[1], [2]]) == graph
+    assert digest("tabicl", prepared, [[2], [1]]) != graph
+    data.iloc[::-1].rename(columns={"SMI": "smiles"}).to_csv(prepared, index=False)
+    assert digest("tabicl", prepared, [[1], [2]]) is None

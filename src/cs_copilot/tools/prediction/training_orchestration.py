@@ -17,8 +17,10 @@ import shutil
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
+import numpy as np
 import pandas as pd
 from scipy.stats import kendalltau, spearmanr
+from sklearn.metrics import average_precision_score, log_loss, matthews_corrcoef
 
 from .applicability_domain import (
     QSAR_ROW_ID_COLUMN,
@@ -82,11 +84,16 @@ def normalize_classification_label(value: Any) -> Any:
     if isinstance(value, str):
         stripped = value.strip()
         return stripped if stripped else None
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
     return value
 
 
 def label_key(value: Any) -> str:
-    return json.dumps(normalize_classification_label(value), sort_keys=True, default=str)
+    value = normalize_classification_label(value)
+    if isinstance(value, float) and value.is_integer():
+        value = int(value)
+    return json.dumps(value, sort_keys=True, default=str)
 
 
 def json_safe_label(value: Any) -> Any:
@@ -170,6 +177,30 @@ def classification_probability_column(
     label_slug = safe_slug(str(json_safe_label(class_label))) or f"class_{class_index}"
     prefix = "" if primary_target else f"{target_column}_"
     return f"{prefix}probability_{label_slug}"
+
+
+def classification_probabilities_from_frame(
+    frame: pd.DataFrame,
+    class_labels: Sequence[Any],
+    *,
+    target_column: Optional[str] = None,
+    primary_target: bool = True,
+) -> Optional[pd.DataFrame]:
+    """Read probabilities by class name, including the original TabICL column format."""
+    columns = []
+    prefix = "" if primary_target else f"{target_column}_"
+    for index, label in enumerate(class_labels):
+        canonical = classification_probability_column(
+            label, index, target_column=target_column, primary_target=primary_target
+        )
+        original = f"{prefix}probability_{json_safe_label(label)}"
+        column = next((name for name in (original, canonical) if name in frame), None)
+        if column is None or column in columns:
+            return None
+        columns.append(column)
+    if not columns:
+        return None
+    return frame.loc[:, columns].set_axis(class_labels, axis=1)
 
 
 def build_classification_prediction_frame(
@@ -360,13 +391,18 @@ def compute_regression_metrics(
     y_pred: pd.Series,
     *,
     target_column: Optional[str] = None,
+    absolute_error_tolerance: Optional[float] = None,
 ) -> Dict[str, Any]:
-    """Compute the standard QSAR regression metrics on aligned values."""
+    """Score finite paired observations; bias is predicted minus observed."""
+    if absolute_error_tolerance is not None and (
+        not math.isfinite(absolute_error_tolerance) or absolute_error_tolerance < 0
+    ):
+        raise ValueError("absolute_error_tolerance must be finite and nonnegative.")
     actual_values = pd.to_numeric(y_true, errors="coerce")
     predicted_values = pd.to_numeric(y_pred, errors="coerce")
-    valid_mask = actual_values.notna() & predicted_values.notna()
+    valid_mask = np.isfinite(actual_values) & np.isfinite(predicted_values)
     if not valid_mask.any():
-        return {}
+        return {"n": 0}
 
     actual = actual_values[valid_mask].astype(float)
     predicted = predicted_values[valid_mask].astype(float)
@@ -380,19 +416,13 @@ def compute_regression_metrics(
     ss_res = float((residuals.pow(2)).sum())
     spearman = None
     kendall = None
-    try:
-        spearman_stat = spearmanr(actual.to_numpy(), predicted.to_numpy(), nan_policy="omit")
-        spearman = float(spearman_stat.statistic) if spearman_stat.statistic is not None else None
-    except Exception:
-        pass
-    try:
-        kendall_stat = kendalltau(actual.to_numpy(), predicted.to_numpy(), nan_policy="omit")
-        kendall = float(kendall_stat.statistic) if kendall_stat.statistic is not None else None
-    except Exception:
-        pass
-    return {
+    if actual.nunique() > 1 and predicted.nunique() > 1:
+        spearman = float(spearmanr(actual, predicted).statistic)
+        kendall = float(kendalltau(actual, predicted).statistic)
+    metrics = {
         "mse": mse,
         "mae": mae,
+        "bias": -float(residuals.mean()),
         "rae": float(rae_num / rae_denom) if rae_denom > 0 else None,
         "rmse": float(math.sqrt(mse)),
         "r2": float(1.0 - (ss_res / ss_tot)) if ss_tot > 0 else None,
@@ -401,6 +431,10 @@ def compute_regression_metrics(
         "n": int(valid_mask.sum()),
         **({"target_column": target_column} if target_column else {}),
     }
+    if absolute_error_tolerance is not None:
+        metrics["absolute_error_tolerance"] = float(absolute_error_tolerance)
+        metrics["within_tolerance"] = float(residuals.abs().le(absolute_error_tolerance).mean())
+    return metrics
 
 
 def _binary_roc_auc(y_true_codes: pd.Series, positive_scores: pd.Series) -> Optional[float]:
@@ -422,28 +456,35 @@ def compute_classification_metrics(
     *,
     class_labels: Optional[Sequence[Any]] = None,
     positive_scores: Optional[pd.Series] = None,
+    positive_probabilities: Optional[pd.Series] = None,
+    class_probabilities: Optional[pd.DataFrame] = None,
     target_column: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Compute standard QSAR classification metrics for binary or multiclass labels."""
-    truth = y_true.map(normalize_classification_label)
-    pred = y_pred.map(normalize_classification_label)
-    mask = truth.notna() & pred.notna()
-    truth = truth[mask].reset_index(drop=True)
-    pred = pred[mask].reset_index(drop=True)
-    if truth.empty:
-        return {}
+    """Score paired labels. Probability columns are keyed by the original class labels.
 
-    labels = list(class_labels or resolve_class_labels(pd.concat([truth, pred], ignore_index=True)))
-    if len(labels) < 2:
-        return {}
+    Binary scores refer to class_labels[1]. A decision score may be inside
+    [0, 1] without being a probability. Brier score requires probabilities.
+    Per-class metrics with a zero denominator are undefined. Macro averages
+    include defined classes, so balanced accuracy averages recall over
+    observed classes, and macro F1 includes classes observed or predicted.
+    """
+    if len(y_true) != len(y_pred):
+        raise ValueError("Classification observations and predictions must have the same length.")
+    truth = y_true.reset_index(drop=True).map(normalize_classification_label)
+    pred = y_pred.reset_index(drop=True).map(normalize_classification_label)
+    labels = (
+        list(class_labels)
+        if class_labels is not None
+        else resolve_class_labels(pd.concat([truth, pred], ignore_index=True))
+    )
 
     true_codes, _ = encode_classification_labels(truth, labels)
     pred_codes, _ = encode_classification_labels(pred, labels)
     valid = true_codes.notna() & pred_codes.notna()
-    true_codes = true_codes[valid].astype(int).reset_index(drop=True)
-    pred_codes = pred_codes[valid].astype(int).reset_index(drop=True)
+    true_codes = true_codes[valid].astype(int)
+    pred_codes = pred_codes[valid].astype(int)
     if true_codes.empty:
-        return {}
+        return {"n": 0}
 
     rows: List[Dict[str, Any]] = []
     recalls: List[float] = []
@@ -454,12 +495,15 @@ def compute_classification_metrics(
         fp = int(((true_codes != class_index) & (pred_codes == class_index)).sum())
         fn = int(((true_codes == class_index) & (pred_codes != class_index)).sum())
         support = int((true_codes == class_index).sum())
-        precision = float(tp / (tp + fp)) if tp + fp else 0.0
-        recall = float(tp / (tp + fn)) if tp + fn else 0.0
-        f1 = float(2.0 * precision * recall / (precision + recall)) if precision + recall else 0.0
-        precisions.append(precision)
-        recalls.append(recall)
-        f1_values.append(f1)
+        precision = tp / (tp + fp) if tp + fp else None
+        recall = tp / support if support else None
+        f1 = 2 * tp / (2 * tp + fp + fn) if 2 * tp + fp + fn else None
+        if precision is not None:
+            precisions.append(precision)
+        if recall is not None:
+            recalls.append(recall)
+        if f1 is not None:
+            f1_values.append(f1)
         rows.append(
             {
                 "class_label": json_safe_label(class_label),
@@ -473,6 +517,11 @@ def compute_classification_metrics(
     accuracy = float((true_codes == pred_codes).mean())
     metrics: Dict[str, Any] = {
         "accuracy": accuracy,
+        "mcc": (
+            float(matthews_corrcoef(true_codes, pred_codes))
+            if true_codes.nunique() > 1 and pred_codes.nunique() > 1
+            else None
+        ),
         "balanced_accuracy": float(sum(recalls) / len(recalls)) if recalls else None,
         "precision_macro": float(sum(precisions) / len(precisions)) if precisions else None,
         "recall_macro": float(sum(recalls) / len(recalls)) if recalls else None,
@@ -498,17 +547,69 @@ def compute_classification_metrics(
                 "precision": binary_row["precision"],
                 "recall": binary_row["recall"],
                 "f1": binary_row["f1"],
+                "prevalence": float(true_codes.eq(1).mean()),
             }
         )
-        if positive_scores is not None:
-            scores = positive_scores.reset_index(drop=True)
-            if len(scores) == len(mask):
-                scores = scores[mask.to_numpy()].reset_index(drop=True)
-            if len(scores) == len(valid):
-                scores = scores[valid.to_numpy()].reset_index(drop=True)
-            auc = _binary_roc_auc(true_codes, pd.to_numeric(scores, errors="coerce"))
-            if auc is not None:
-                metrics["roc_auc"] = auc
+    probabilities = None
+    if class_probabilities is not None and len(class_probabilities) == len(truth):
+        column_keys = [label_key(column) for column in class_probabilities.columns]
+        label_keys = [label_key(label) for label in labels]
+        if len(set(column_keys)) == len(column_keys) and set(column_keys) == set(label_keys):
+            probabilities = class_probabilities.iloc[
+                :, [column_keys.index(key) for key in label_keys]
+            ]
+            probabilities = (
+                probabilities.reset_index(drop=True)
+                .loc[valid]
+                .apply(pd.to_numeric, errors="coerce")
+            )
+            valid_probabilities = (
+                probabilities.ge(0).all(axis=1)
+                & probabilities.le(1).all(axis=1)
+                & probabilities.notna().all(axis=1)
+                & np.isclose(probabilities.sum(axis=1), 1.0, rtol=0, atol=1e-6)
+            )
+            probabilities = probabilities.loc[valid_probabilities]
+    if len(labels) == 2:
+        scores = None
+        probability_scores = None
+        if probabilities is not None:
+            probability_scores = probabilities.iloc[:, 1]
+        elif positive_probabilities is not None and len(positive_probabilities) == len(truth):
+            probability_scores = pd.to_numeric(
+                positive_probabilities.reset_index(drop=True).loc[valid], errors="coerce"
+            )
+            probability_scores = probability_scores.loc[probability_scores.between(0, 1)]
+        if probability_scores is not None:
+            scores = probability_scores
+        if positive_scores is not None and len(positive_scores) == len(truth):
+            scores = pd.to_numeric(
+                positive_scores.reset_index(drop=True).loc[valid], errors="coerce"
+            )
+            scores = scores.loc[np.isfinite(scores)]
+        if scores is not None:
+            metrics["n_scores"] = len(scores)
+            scored_truth = true_codes.loc[scores.index]
+            if not scored_truth.empty:
+                metrics["score_prevalence"] = float(scored_truth.eq(1).mean())
+            if scored_truth.nunique() == 2:
+                metrics["roc_auc"] = _binary_roc_auc(scored_truth, scores)
+                metrics["average_precision"] = float(average_precision_score(scored_truth, scores))
+        if probability_scores is not None and not probability_scores.empty:
+            metrics["n_probabilities"] = len(probability_scores)
+            metrics["brier_score"] = float(
+                (probability_scores - true_codes.loc[probability_scores.index]).pow(2).mean()
+            )
+    elif len(labels) > 2 and probabilities is not None:
+        metrics["n_scores"] = len(probabilities)
+        if not probabilities.empty:
+            metrics["log_loss"] = float(
+                log_loss(
+                    true_codes.loc[probabilities.index],
+                    probabilities.to_numpy(dtype=float),
+                    labels=list(range(len(labels))),
+                )
+            )
     return metrics
 
 
@@ -651,6 +752,9 @@ def build_applicability_domain_for_training(
                     task=task,
                     target_column=target_column,
                     class_labels=primary_run.get("class_labels"),
+                    absolute_error_tolerance=(
+                        (primary_run.get("metrics") or {}).get(label) or {}
+                    ).get("absolute_error_tolerance"),
                 )
                 if ad_metrics:
                     split_score_summaries[label].update(ad_metrics)
@@ -743,17 +847,34 @@ def _prediction_columns(
     return true_col, pred_col
 
 
-def _positive_score_column(frame: pd.DataFrame) -> Optional[str]:
-    for column in ("positive_probability", "probability"):
-        if column in frame.columns:
-            return column
-    return next(
-        (
-            column
-            for column in frame.columns
-            if str(column).endswith("_positive_probability") or str(column).endswith("_probability")
+def classification_metrics_from_prediction_frame(
+    frame: pd.DataFrame,
+    *,
+    true_column: str,
+    prediction_column: str,
+    target_column: str,
+    class_labels: Optional[Sequence[Any]] = None,
+    primary_target: bool = True,
+) -> Dict[str, Any]:
+    truth, pred = frame[true_column], frame[prediction_column]
+    labels = (
+        list(class_labels)
+        if class_labels is not None
+        else resolve_class_labels(pd.concat([truth, pred], ignore_index=True))
+    )
+    score_names = [f"{target_column}_positive_probability", f"{target_column}_probability"]
+    if primary_target:
+        score_names.extend(["positive_probability", "probability"])
+    score_column = next((name for name in score_names if name in frame), None)
+    return compute_classification_metrics(
+        truth,
+        pred,
+        class_labels=labels,
+        positive_probabilities=frame[score_column] if score_column else None,
+        class_probabilities=classification_probabilities_from_frame(
+            frame, labels, target_column=target_column, primary_target=primary_target
         ),
-        None,
+        target_column=target_column,
     )
 
 
@@ -764,6 +885,7 @@ def attach_ad_scores_and_metrics_to_predictions(
     task: PredictionTaskSpec,
     target_column: Optional[str],
     class_labels: Optional[Sequence[Any]] = None,
+    absolute_error_tolerance: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Append AD scores to predictions and compute all/in/out metrics."""
     if not predictions_path or not target_column:
@@ -780,36 +902,36 @@ def attach_ad_scores_and_metrics_to_predictions(
         metric_frame = frame.copy()
         metric_frame["__ad_true"] = metric_frame[true_col]
         metric_frame["__ad_pred"] = metric_frame[pred_col]
-        score_col = (
-            _positive_score_column(metric_frame) if is_classification_task(task.task_type) else None
-        )
-
         if is_classification_task(task.task_type):
+            labels = class_labels or resolve_class_labels(
+                pd.concat([frame[true_col], frame[pred_col]])
+            )
 
             def metric_func(
                 y_true: pd.Series,
                 y_pred: pd.Series,
-                *,
-                positive_scores: Optional[pd.Series] = None,
-                target_column: Optional[str] = None,
+                **_: Any,
             ) -> Dict[str, Any]:
-                return compute_classification_metrics(
-                    y_true,
-                    y_pred,
-                    class_labels=class_labels,
-                    positive_scores=positive_scores,
+                return classification_metrics_from_prediction_frame(
+                    frame.loc[y_true.index],
+                    true_column=true_col,
+                    prediction_column=pred_col,
+                    class_labels=labels,
                     target_column=target_column,
                 )
 
         else:
-            metric_func = compute_regression_metrics
+
+            def metric_func(y_true: pd.Series, y_pred: pd.Series, **kwargs: Any) -> Dict[str, Any]:
+                return compute_regression_metrics(
+                    y_true, y_pred, absolute_error_tolerance=absolute_error_tolerance, **kwargs
+                )
 
         metrics = metrics_by_ad_status(
             frame=metric_frame,
             metric_func=metric_func,
             target_column="__ad_true",
             prediction_column="__ad_pred",
-            score_column=score_col,
         )
         for section in ("metrics_all", "metrics_in_domain", "metrics_out_of_domain"):
             if isinstance(metrics.get(section), dict) and metrics[section].get("target_column"):
@@ -824,90 +946,176 @@ def build_cross_validation_artifacts(
     split_results: List[Dict[str, Any]],
     output_dir: Path,
     target_column: str,
+    task_type: str = "regression",
+    absolute_error_tolerance: Optional[float] = None,
 ) -> Dict[str, Any]:
-    rows: List[Dict[str, Any]] = []
-    for split_result in split_results:
-        # A CV fold is train/validation.  Only an explicit outer test remains
-        # a test set, so OOF aggregation reads validation predictions first.
-        predictions_path = split_result.get("validation_predictions_path") or split_result.get(
-            "test_predictions_path"
-        )
-        split_payload = split_result.get("split_payload") or []
-        if not predictions_path or not split_payload:
+    classification = is_classification_task(task_type)
+    labels = None
+    frames = []
+    for run in split_results:
+        split_payload = run.get("split_payload") or []
+        predictions_path = run.get("validation_predictions_path")
+        if not split_payload or not predictions_path or not Path(predictions_path).is_file():
             continue
-        path = Path(str(predictions_path)).expanduser()
-        if not path.exists():
+        split = split_payload[0]
+        # An outer test file may have the same length as a fold's validation set.
+        # Only predictions for the specified validation rows are out of fold.
+        indices = split.get("val") or split.get("validation") or []
+        if not indices:
             continue
-        frame = pd.read_csv(path)
+        if classification and labels is None:
+            validation_metrics = (
+                (run.get("metrics") or {}).get("validation") or run.get("validation_metrics") or {}
+            )
+            labels = run.get("class_labels") or validation_metrics.get("class_labels")
+        label_dtypes = None
+        if labels and all(isinstance(label, str) for label in labels):
+            label_dtypes = dict.fromkeys(
+                [
+                    "y_true",
+                    "y_pred",
+                    target_column,
+                    f"{target_column}_true",
+                    f"{target_column}_prediction",
+                    "prediction",
+                ],
+                str,
+            )
+        frame = pd.read_csv(predictions_path, dtype=label_dtypes)
         true_col, pred_col = _prediction_columns(frame, target_column)
-        validation_indices = [
-            int(idx)
-            for idx in (
-                (split_payload[0] or {}).get("val")
-                or (split_payload[0] or {}).get("validation")
-                or (split_payload[0] or {}).get("test")
-                or []
-            )
-        ]
-        if not true_col or not pred_col or len(frame) != len(validation_indices):
+        # All three backends write explicit observations to validation artifacts.
+        # In inference-only CSVs the target-named column may alias the prediction.
+        if (
+            true_col not in ("y_true", f"{target_column}_true")
+            or not pred_col
+            or len(frame) != len(indices)
+        ):
             continue
-        metadata = (split_payload[0] or {}).get("metadata") or {}
-        repeat_index = int(metadata.get("cv_repeat") or split_result.get("repeat_index") or 1)
-        fold_index = int(metadata.get("cv_fold") or split_result.get("fold_index") or 1)
-        for row_index, source_row_index in enumerate(validation_indices):
-            y_true = pd.to_numeric(
-                pd.Series([frame.iloc[row_index][true_col]]), errors="coerce"
-            ).iloc[0]
-            y_pred = pd.to_numeric(
-                pd.Series([frame.iloc[row_index][pred_col]]), errors="coerce"
-            ).iloc[0]
-            if pd.isna(y_true) or pd.isna(y_pred):
+        if "source_row_index" in frame:
+            indexed = frame.set_index("source_row_index")
+            if not indexed.index.is_unique or set(indexed.index) != set(indices):
                 continue
-            residual = float(y_true) - float(y_pred)
-            rows.append(
-                {
-                    "repeat": repeat_index,
-                    "fold": fold_index,
-                    "fold_label": split_result.get("strategy_label"),
-                    "source_row_index": source_row_index,
-                    "y_true": float(y_true),
-                    "y_pred": float(y_pred),
-                    "residual": residual,
-                    "absolute_error": abs(residual),
-                }
-            )
-
-    if not rows:
+            frame = indexed.loc[indices].reset_index()
+        metadata = split.get("metadata") or {}
+        fold = pd.DataFrame(
+            {
+                "repeat": int(metadata.get("cv_repeat") or run.get("repeat_index") or 1),
+                "fold": int(metadata.get("cv_fold") or run.get("fold_index") or 1),
+                "fold_label": run.get("strategy_label"),
+                "source_row_index": indices,
+                "y_true": frame[true_col],
+                "y_pred": frame[pred_col],
+            }
+        )
+        if classification:
+            for column in frame:
+                if column.startswith("probability_") or column in (
+                    "positive_probability",
+                    "probability",
+                    f"{target_column}_positive_probability",
+                ):
+                    fold[column] = frame[column]
+            fold = fold.dropna(subset=["y_true", "y_pred"])
+        else:
+            numeric = fold[["y_true", "y_pred"]].apply(pd.to_numeric, errors="coerce")
+            fold[["y_true", "y_pred"]] = numeric
+            fold = fold.loc[np.isfinite(numeric).all(axis=1)].copy()
+            fold["residual"] = fold["y_true"] - fold["y_pred"]
+            fold["absolute_error"] = fold["residual"].abs()
+        if not fold.empty:
+            frames.append(fold)
+    if not frames:
         return {}
 
     output_dir.mkdir(parents=True, exist_ok=True)
-    fold_predictions = pd.DataFrame(rows)
+    fold_predictions = pd.concat(frames, ignore_index=True)
+    if fold_predictions.duplicated(["repeat", "source_row_index"]).any():
+        raise ValueError("A validation row occurs more than once in one cross-validation repeat.")
     fold_predictions_path = output_dir / "cv_fold_predictions.csv"
     fold_predictions.to_csv(fold_predictions_path, index=False)
 
-    repeat_rows: List[Dict[str, Any]] = []
-    for repeat, group in fold_predictions.groupby("repeat", sort=True):
-        metrics = compute_regression_metrics(
+    if classification and labels is None:
+        labels = resolve_class_labels(
+            pd.concat([fold_predictions["y_true"], fold_predictions["y_pred"]])
+        )
+
+    def pooled_scores(group: pd.DataFrame) -> Dict[str, Any]:
+        if classification:
+            return classification_metrics_from_prediction_frame(
+                group,
+                true_column="y_true",
+                prediction_column="y_pred",
+                target_column=target_column,
+                class_labels=labels,
+            )
+        return compute_regression_metrics(
             group["y_true"],
             group["y_pred"],
             target_column=target_column,
+            absolute_error_tolerance=absolute_error_tolerance,
         )
+
+    fold_rows = [
+        {"repeat": int(repeat), "fold": int(fold), **pooled_scores(group)}
+        for (repeat, fold), group in fold_predictions.groupby(["repeat", "fold"], sort=True)
+    ]
+    fold_metrics_path = output_dir / "cv_fold_metrics.csv"
+    pd.DataFrame(fold_rows).to_csv(fold_metrics_path, index=False)
+
+    repeat_rows = []
+    for repeat, group in fold_predictions.groupby("repeat", sort=True):
+        metrics = pooled_scores(group)
         metrics["repeat"] = int(repeat)
-        metrics["q2"] = metrics.get("r2")
+        if not classification:
+            metrics["q2"] = metrics.get("r2")
         repeat_rows.append(metrics)
     repeat_metrics = pd.DataFrame(repeat_rows)
     repeat_metrics_path = output_dir / "cv_repeat_metrics.csv"
     repeat_metrics.to_csv(repeat_metrics_path, index=False)
 
-    metric_names = ("q2", "r2", "rmse", "mae", "mse", "rae", "spearman", "kendall")
+    metric_names = (
+        (
+            "accuracy",
+            "balanced_accuracy",
+            "precision_macro",
+            "recall_macro",
+            "f1_macro",
+            "precision",
+            "recall",
+            "f1",
+            "mcc",
+            "prevalence",
+            "roc_auc",
+            "average_precision",
+            "brier_score",
+            "log_loss",
+        )
+        if classification
+        else (
+            "q2",
+            "r2",
+            "rmse",
+            "mae",
+            "mse",
+            "rae",
+            "spearman",
+            "kendall",
+            "bias",
+            "within_tolerance",
+        )
+    )
     summary: Dict[str, Any] = {
         "n_repeats": int(fold_predictions["repeat"].nunique()),
         "n_folds": int(fold_predictions["fold"].nunique()),
         "n_predictions": int(len(fold_predictions)),
+        "n_requested_folds": len(split_results),
+        "n_scored_folds": len(frames),
         "metrics": {},
     }
     for metric_name in metric_names:
-        values = pd.to_numeric(repeat_metrics.get(metric_name), errors="coerce").dropna()
+        if metric_name not in repeat_metrics:
+            continue
+        values = pd.to_numeric(repeat_metrics[metric_name], errors="coerce").dropna()
         if values.empty:
             continue
         summary["metrics"][metric_name] = {
@@ -917,15 +1125,25 @@ def build_cross_validation_artifacts(
             "max": float(values.max()),
         }
 
-    mean_rmse = (summary["metrics"].get("rmse") or {}).get("mean")
-    molecule_stats = fold_predictions.groupby("source_row_index", as_index=False).agg(
-        y_true=("y_true", "first"), avg_pred=("y_pred", "mean")
-    )
-    molecule_stats["abs_error"] = (molecule_stats["avg_pred"] - molecule_stats["y_true"]).abs()
-    if mean_rmse is not None:
-        molecule_stats["outlier"] = molecule_stats["abs_error"] >= (2.0 * float(mean_rmse))
-        summary["outlier_threshold_abs_error"] = 2.0 * float(mean_rmse)
-        summary["outlier_count"] = int(molecule_stats["outlier"].sum())
+    if classification:
+        classified = fold_predictions.assign(
+            correct=fold_predictions["y_pred"].eq(fold_predictions["y_true"])
+        )
+        molecule_stats = classified.groupby("source_row_index", as_index=False).agg(
+            y_true=("y_true", "first"),
+            n_predictions=("correct", "size"),
+            fraction_correct=("correct", "mean"),
+        )
+    else:
+        mean_rmse = (summary["metrics"].get("rmse") or {}).get("mean")
+        molecule_stats = fold_predictions.groupby("source_row_index", as_index=False).agg(
+            y_true=("y_true", "first"), avg_pred=("y_pred", "mean")
+        )
+        molecule_stats["abs_error"] = (molecule_stats["avg_pred"] - molecule_stats["y_true"]).abs()
+        if mean_rmse is not None:
+            molecule_stats["outlier"] = molecule_stats["abs_error"] >= (2.0 * float(mean_rmse))
+            summary["outlier_threshold_abs_error"] = 2.0 * float(mean_rmse)
+            summary["outlier_count"] = int(molecule_stats["outlier"].sum())
     molecule_stats_path = output_dir / "cv_molecule_stats.csv"
     molecule_stats.to_csv(molecule_stats_path, index=False)
 
@@ -934,6 +1152,7 @@ def build_cross_validation_artifacts(
     return {
         "fold_predictions_path": str(fold_predictions_path),
         "repeat_metrics_path": str(repeat_metrics_path),
+        "fold_metrics_path": str(fold_metrics_path),
         "summary_path": str(summary_path),
         "molecule_stats_path": str(molecule_stats_path),
         "summary": summary,

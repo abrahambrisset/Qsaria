@@ -18,12 +18,17 @@ from cs_copilot.tools.chemistry.standardize import (
 )
 
 from .applicability_domain import (
-    append_ad_scores_to_csv,
     has_modern_applicability_domain,
     score_record_applicability_domain,
 )
 from .external_evaluation import evaluate_model_on_external_dataset
 from .model_registry_toolkit import ModelRegistryToolkit
+from .prediction_rows import (
+    attach_domain_scores,
+    merge_fresh_predictions,
+    prediction_input,
+    prediction_status,
+)
 from .qsar_response_compaction import (
     compact_applicability_domain_for_response,
     compact_prediction_result_for_response,
@@ -138,6 +143,8 @@ class PredictionInferenceToolkit(Toolkit):
             else (Path(".files") / "prediction_inputs" / f"{model_id}_input.csv").resolve()
         )
         local_input.parent.mkdir(parents=True, exist_ok=True)
+        targets = list(record.task.target_columns or [])
+        df = prediction_input(df, targets)
         df.to_csv(local_input, index=False)
 
         result = backend.predict_from_csv(
@@ -146,6 +153,9 @@ class PredictionInferenceToolkit(Toolkit):
             preds_path=str(output_path),
             return_uncertainty=return_uncertainty,
         )
+        generated = pd.read_csv(output_path)
+        prediction_status(generated, targets, record.task.task_type)
+        enriched = merge_fresh_predictions(source_df, df, generated, targets)
         record_ad = record.applicability_domain or {}
         has_modern_ad = has_modern_applicability_domain(record_ad)
         if has_modern_ad:
@@ -157,25 +167,17 @@ class PredictionInferenceToolkit(Toolkit):
                 backend=backend,
             )
             if common_ad_result.get("scores") is not None:
-                ad_columns = append_ad_scores_to_csv(output_path, common_ad_result["scores"])
+                scores = common_ad_result["scores"]
+                enriched = attach_domain_scores(enriched, scores)
                 result["applicability_domain"] = common_ad_result.get("summary") or {}
-                result["applicability_domain_columns"] = ad_columns
+                result["applicability_domain_columns"] = [c for c in scores if c.startswith("ad_")]
 
-        predictions_only_df = pd.read_csv(output_path)
-        prediction_columns = [
-            column for column in predictions_only_df.columns if column not in source_df.columns
-        ]
-        if prediction_columns:
-            enriched_output_df = pd.concat(
-                [
-                    source_df.reset_index(drop=True),
-                    predictions_only_df[prediction_columns].reset_index(drop=True),
-                ],
-                axis=1,
-            )
-            enriched_output_df.to_csv(output_path, index=False)
-
-        preview_df = pd.read_csv(output_path)
+        valid = prediction_status(enriched, targets, record.task.task_type)
+        enriched["prediction_status"] = valid.map({True: "predicted", False: "missing_prediction"})
+        result["attempted_count"] = len(enriched)
+        result["predicted_count"] = int(valid.sum())
+        enriched.to_csv(output_path, index=False)
+        preview_df = enriched
         preview_columns = list(preview_df.columns)
         preview = preview_df.head(5).to_dict(orient="records")
         num_rows = int(len(preview_df))
@@ -261,6 +263,11 @@ class PredictionInferenceToolkit(Toolkit):
         target_columns: Optional[List[str]] = None,
         evaluation_label: Optional[str] = None,
         agent: Optional[Agent] = None,
+        absolute_error_tolerance: Optional[float] = None,
+        unit: Optional[str] = None,
+        scorecard_presentation: Optional[Dict[str, Any]] = None,
+        protocol_endpoint: Optional[str] = None,
+        protocol_task_type: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Append an external labelled-dataset evaluation to a persisted catalog model."""
         if agent is None:
@@ -277,6 +284,11 @@ class PredictionInferenceToolkit(Toolkit):
                 smiles_column=smiles_column,
                 target_columns=target_columns,
                 evaluation_label=evaluation_label,
+                absolute_error_tolerance=absolute_error_tolerance,
+                unit=unit,
+                scorecard_presentation=scorecard_presentation,
+                protocol_endpoint=protocol_endpoint,
+                protocol_task_type=protocol_task_type,
             )
         except ValueError as exc:
             if _MISSING_TARGETS_ERROR in str(exc):

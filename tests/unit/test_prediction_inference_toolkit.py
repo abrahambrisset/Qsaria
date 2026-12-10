@@ -152,3 +152,46 @@ def test_successful_external_evaluation_refreshes_catalog_without_persisting(
 
     assert result == expected
     assert toolkit.registry_toolkit.catalog.refresh_calls == [False]
+
+
+def test_inference_rejects_ambiguous_rows_and_preserves_stale_outputs(tmp_path):
+    import pytest
+
+    class ReorderingBackend:
+        duplicate = False
+
+        def predict_from_csv(
+            self, input_csv, model_record, preds_path, *, return_uncertainty=False
+        ):
+            df = pd.read_csv(input_csv)
+            assert "prediction" not in df
+            frame = df[["__qsar_row_id"]].assign(prediction=[3.0, 8.0])
+            if self.duplicate:
+                frame["__qsar_row_id"] = [0, 0]
+            frame.iloc[::-1].to_csv(preds_path, index=False)
+            return {}
+
+    record = _record(tmp_path)
+    backend = ReorderingBackend()
+    toolkit = PredictionInferenceToolkit(
+        backends={"mock": backend}, registry_toolkit=_Registry(record), register_tools=False
+    )
+    src = tmp_path / "rescore.csv"
+    pd.DataFrame(
+        {"smiles": ["CCO", "CCO"], "prediction": [0.0, 0.0], "id": ["same", "same"]}
+    ).to_csv(src, index=False)
+    kwargs = {
+        "model_id": record.model_id,
+        "input_csv": str(src),
+        "preds_path": str(tmp_path / "preds.csv"),
+        "materialized_input_path": str(tmp_path / "prepared.csv"),
+        "agent": SimpleNamespace(session_state={}),
+    }
+    result = toolkit.predict_from_csv(**kwargs)
+    out = pd.read_csv(result["preds_path"])
+    assert out["prediction"].tolist() == [3.0, 8.0]
+    assert out["input__prediction"].tolist() == [0.0, 0.0]
+    assert result["predicted_count"] == 2
+    backend.duplicate = True
+    with pytest.raises(ValueError, match="duplicated"):
+        toolkit.predict_from_csv(**kwargs)

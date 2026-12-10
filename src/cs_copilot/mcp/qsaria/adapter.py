@@ -526,6 +526,79 @@ def build_qsaria_tool(
     return _invoke
 
 
+def uses_modeling_protocol(spec: QsariaToolSpec) -> bool:
+    return spec.mcp_name.startswith("qsaria_training_train_") or spec.method in {
+        "benchmark_qsar_models",
+        "evaluate_model_on_dataset",
+    }
+
+
+def apply_experiment_protocol(
+    spec: QsariaToolSpec, public_state: Mapping[str, Any], arguments: dict[str, Any]
+) -> None:
+    """Apply the frozen scientific choices for synchronous and detached calls."""
+    snapshot_data = public_state.get("modeling_protocol")
+    if snapshot_data is None or not uses_modeling_protocol(spec):
+        return
+
+    from cs_copilot.tools.prediction.modeling_protocol import replay_protocol
+    from cs_copilot.tools.prediction.protocol_execution import (
+        bind_benchmark_request,
+        bind_training_request,
+        training_request_payload,
+    )
+    from cs_copilot.tools.prediction.qsar_contracts import (
+        ChempropTrainingRequest,
+        LightGBMTrainingRequest,
+        QsariaTrainingRequest,
+        TabICLTrainingRequest,
+    )
+    from cs_copilot.tools.prediction.qsar_training_toolkit import _to_unified_training_request
+
+    snapshot = replay_protocol(snapshot_data)
+    training_models = {
+        "train_qsar_model": QsariaTrainingRequest,
+        "train_chemprop_model": ChempropTrainingRequest,
+        "train_lightgbm_model": LightGBMTrainingRequest,
+        "train_tabicl_model": TabICLTrainingRequest,
+    }
+    if spec.method in training_models:
+        request_type = training_models[spec.method]
+        raw = arguments.get("request")
+        if isinstance(raw, dict):
+            raw = {
+                "task_type": snapshot.protocol.task_type,
+                "target_columns": [snapshot.protocol.endpoint],
+                **raw,
+            }
+            raw["validation"] = snapshot.protocol.validation.model_dump(mode="json")
+        request = request_type.model_validate(raw)
+        bound = bind_training_request(snapshot, _to_unified_training_request(request))
+        arguments["request"] = training_request_payload(bound)
+    elif spec.method == "benchmark_qsar_models":
+        if "request" not in arguments:
+            raise ValueError("Benchmark requires a request object.")
+        arguments["request"] = bind_benchmark_request(snapshot, arguments["request"]).model_dump(
+            mode="json"
+        )
+    elif spec.method == "evaluate_model_on_dataset":
+        protocol = snapshot.protocol
+        expected = [protocol.endpoint]
+        if arguments.get("target_columns") not in (None, expected):
+            raise ValueError("External evaluation targets must match the frozen protocol endpoint.")
+        arguments["target_columns"] = expected
+        arguments["protocol_endpoint"] = protocol.endpoint
+        arguments["protocol_task_type"] = protocol.task_type
+        arguments["unit"] = protocol.unit
+        arguments["absolute_error_tolerance"] = protocol.tolerance
+        arguments["scorecard_presentation"] = {
+            "audience": protocol.audience,
+            "metric": protocol.metric,
+            "direction": protocol.direction,
+            "snapshot_id": snapshot.snapshot_id,
+        }
+
+
 def invoke_qsaria_spec(
     spec: QsariaToolSpec,
     instance: Any,
@@ -583,6 +656,11 @@ def invoke_qsaria_spec(
         experiment_id = str(call_kwargs.pop("experiment_id"))
     except KeyError as exc:
         raise MCPToolError(f"{spec.mcp_name} requires experiment_id") from exc
+
+    # A conflicting frozen protocol is a request error and must not start or
+    # finalize a scientific call. The snapshot is immutable after creation.
+    if uses_modeling_protocol(spec):
+        apply_experiment_protocol(spec, manager.get_experiment_state(experiment_id), call_kwargs)
 
     with manager.run(
         experiment_id,

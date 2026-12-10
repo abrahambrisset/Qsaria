@@ -133,10 +133,19 @@ def _group_balanced_split_payload(
     assigned = {split_name: [] for split_name in split_names}
     current = dict.fromkeys(split_names, 0)
 
-    for _, indices in group_items:
+    if len(group_items) < len(split_names):
+        raise InvalidPredictionInputError(
+            f"{split_type} needs at least {len(split_names)} distinct groups for the requested "
+            f"partitions; found {len(group_items)}."
+        )
+
+    for position, (_, indices) in enumerate(group_items):
+        # Reserve one whole remaining group for every still-empty partition.
+        empty = [name for name in split_names if not assigned[name]]
+        eligible = empty if len(group_items) - position == len(empty) else split_names
         best_split = None
         best_score = None
-        for split_name in split_names:
+        for split_name in eligible:
             remaining = counts[split_name] - current[split_name]
             projected = remaining - len(indices)
             overflow_penalty = 0 if projected >= 0 else abs(projected) * 10_000
@@ -147,22 +156,6 @@ def _group_balanced_split_payload(
                 best_split = split_name
         assigned[best_split].extend(indices)
         current[best_split] += len(indices)
-
-    all_indices = set(range(n_rows))
-    allocated = set().union(*(set(indices) for indices in assigned.values()))
-    remainder = sorted(all_indices - allocated)
-    if remainder:
-        assigned["train"].extend(remainder)
-
-    # ponytail: grouped toy datasets can starve a target split; move one row rather than return invalid splits.
-    for split_name in split_names:
-        if not assigned[split_name]:
-            donor = max(split_names, key=lambda name: len(assigned[name]))
-            if len(assigned[donor]) <= 1:
-                raise InvalidPredictionInputError(
-                    "Grouped split could not create non-empty requested splits."
-                )
-            assigned[split_name].append(assigned[donor].pop())
 
     return _finalize_split(
         assigned,

@@ -64,9 +64,11 @@ def test_profile_contract_contains_46_tools() -> None:
             "qsaria_create_experiment",
             "qsaria_list_experiments",
             "qsaria_complete_experiment",
+            "qsaria_preview_protocol",
+            "qsaria_search_protocol_papers",
         }
     )
-    assert len(tools) == 46
+    assert len(tools) == 48
 
 
 def test_report_handoff_schema_matches_single_mission_runtime_policy() -> None:

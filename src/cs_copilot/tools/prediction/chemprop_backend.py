@@ -40,6 +40,7 @@ from .backend import (
 )
 from .backend_capabilities import enrich_backend_environment
 from .chemprop_adapter import normalize_chemprop_classification_predictions
+from .prediction_rows import ROW_ID
 from .qsar_contracts import ChempropHpoptWorkerJob, ChempropRunRequest
 from .training_orchestration import is_classification_task, normalize_task_type
 
@@ -656,7 +657,18 @@ class ChempropBackend(PredictionBackend):
             if str(column).startswith("fp_")
         }
         frame = frame.rename(columns=rename)
-        feature_columns = [str(column) for column in frame.columns]
+        feature_columns = [str(column) for column in frame.columns if column != ROW_ID]
+        # Chemprop 2.2 fingerprints use an unshuffled test loader with drop_last=False
+        # and write only embedding values. Restore the verified positional IDs here.
+        input_ids = pd.read_csv(input_path, usecols=lambda c: c == ROW_ID)
+        if ROW_ID in input_ids:
+            if (
+                len(frame) != len(input_ids)
+                or input_ids[ROW_ID].isna().any()
+                or not input_ids[ROW_ID].is_unique
+            ):
+                raise PredictionExecutionError("Fingerprint rows do not match the input-row IDs.")
+            frame[ROW_ID] = input_ids[ROW_ID].to_numpy()
         frame.to_csv(output_path, index=False)
         return {
             "fingerprints_path": str(output_path),

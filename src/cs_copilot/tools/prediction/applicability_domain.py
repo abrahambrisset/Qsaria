@@ -28,6 +28,7 @@ from cs_copilot.tools.chemistry.standardize import resolve_smiles_column_name
 from cs_copilot.tools.features.molecular_feature_toolkit import MolecularFeatureToolkit
 
 from .backend import PredictionModelRecord
+from .prediction_rows import ROW_ID, align_rows
 from .qsar_training_policy import safe_slug
 from .tabular_representations import get_tabular_representation
 
@@ -51,7 +52,7 @@ SIMILARITY_SUBSPACES = (
     "chemprop_embedding",
     "continuous",
 )
-QSAR_ROW_ID_COLUMN = "__qsar_row_id"
+QSAR_ROW_ID_COLUMN = ROW_ID
 AD_COLUMNS = [
     "ad_status",
     "ad_method",
@@ -2180,6 +2181,7 @@ def prepare_tabular_features_for_ad(
     feature_dir.mkdir(parents=True, exist_ok=True)
     toolkit = MolecularFeatureToolkit()
     feature_frames: List[pd.DataFrame] = []
+    identity_columns = ["smiles", ROW_ID] if ROW_ID in source else ["smiles"]
     if spec.use_morgan_binary:
         output_csv = feature_dir / "morgan_binary.csv"
         toolkit.smiles_to_morgan_fingerprints(
@@ -2187,7 +2189,7 @@ def prepare_tabular_features_for_ad(
             smiles_column=smiles_column,
             output_csv=str(output_csv),
             include_input_columns=True,
-            input_columns_to_keep=["smiles"],
+            input_columns_to_keep=identity_columns,
             feature_prefix="fp_",
             fingerprint_kind="binary",
             n_jobs=1,
@@ -2200,7 +2202,7 @@ def prepare_tabular_features_for_ad(
             smiles_column=smiles_column,
             output_csv=str(output_csv),
             include_input_columns=True,
-            input_columns_to_keep=["smiles"],
+            input_columns_to_keep=identity_columns,
             feature_prefix="cfp_",
             fingerprint_kind="count",
             n_jobs=1,
@@ -2214,7 +2216,7 @@ def prepare_tabular_features_for_ad(
             output_csv=str(output_csv),
             descriptor_set=str(spec.descriptor_set or "basic"),
             include_input_columns=True,
-            input_columns_to_keep=["smiles"],
+            input_columns_to_keep=identity_columns,
             n_jobs=1,
         )
         feature_frames.append(pd.read_csv(output_csv))
@@ -2222,6 +2224,8 @@ def prepare_tabular_features_for_ad(
     assembled = source.copy()
     additions: List[pd.DataFrame] = []
     for frame in feature_frames:
+        if ROW_ID in source:
+            frame = align_rows(source, frame)
         columns_to_add = [
             column
             for column in feature_columns
@@ -2331,6 +2335,8 @@ def score_record_applicability_domain(
                 ffn_block_index=int(fingerprint_meta.get("ffn_block_index") or -1),
             )
             feature_frame = pd.read_csv(fingerprints["fingerprints_path"])
+            if ROW_ID in input_frame:
+                feature_frame = align_rows(input_frame, feature_frame)
         except Exception as exc:
             reason = f"Chemprop embedding extraction failed for applicability-domain scoring: {exc}"
             scores = _schema_mismatch_scores(
@@ -2365,6 +2371,8 @@ def score_record_applicability_domain(
         score_label=score_label,
         metadata_path=record.metadata_path,
     )
+    if ROW_ID in input_frame and result.get("scores") is not None:
+        result["scores"][ROW_ID] = input_frame[ROW_ID].to_numpy()
     if result.get("available"):
         plots = build_modern_ad_plots(
             result["scores"],

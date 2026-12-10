@@ -150,6 +150,14 @@ Open [http://localhost:8000](http://localhost:8000).
 Some Python modules and commands still use the historical `cs_copilot` and
 `cscopilot-*` names for compatibility with ChemSpace Copilot.
 
+## Personalized modeling protocols
+
+Before training, record the question, target column, unit, deployment setting, and
+primary metric. An optional protocol can select a random, scaffold, or cluster
+holdout, set a regression error tolerance, and choose guided or expert reporting.
+It can include practices explicitly selected from a personal or project file.
+Both report views use the same predictions. [Protocol and scorecard guide](docs/modeling-protocol.md)
+
 ## Containers
 
 ### Docker Compose

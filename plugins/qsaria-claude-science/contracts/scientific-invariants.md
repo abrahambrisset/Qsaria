@@ -17,4 +17,4 @@
 - Scientific execution never authorizes source edits, dependency changes, Git/GitHub actions, plugin installation, or fabricated artifacts.
 - Report runs at most once and simple inspection skips it. The canonical report remains under `.files`.
 - A native Science report copy carries canonical provenance but never becomes scientific source of truth.
-- External research starts only after Qsaria results exist and every external claim is cited.
+- User-requested pre-run paper searches may supply cited rationale and limitations in the accepted modeling protocol. Report scientific conclusions from measured run evidence.
