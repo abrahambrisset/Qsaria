@@ -3,10 +3,10 @@
   "plugin_version": "0.3.1+codex.20260722160248",
   "source": {
     "repository": "https://github.com/abrahambrisset/Qsaria",
-    "commit": "f8d6173a955c4cd0a75c55fe7851199195b585a4",
-    "tree": "ed5d226ee157f420e95c74b20ef898efb30fffdf",
-    "signed_tree": "sha256:c9005d7ab691f89bded970c559d9e4d389ddaea33109b10e9719376f6d00b8d9",
-    "describe": "v1.0.0-alpha-7-gf8d6173",
+    "commit": "530b86efa099aa4ed8e6ab7d1f32bdb9caf80842",
+    "tree": "a72607a5497c01e4be362348befe4b8b36cfd884",
+    "signed_tree": "sha256:d81147778aaf370f693a664bf56231e229e87a814d99561e3eebe4a20a447ef5",
+    "describe": "v1.0.0-alpha-9-g530b86e",
     "dirty": false
   },
   "contracts": {
@@ -16,9 +16,9 @@
     "training": "2.0"
   },
   "signatures": {
-    "prompts": "sha256:16125d4f46036a7a83895c3f8475f0a8f96faa4674da8bc9bfc3c5f157ad1906",
-    "tool_surface": "sha256:a776aac96c98c19765f05a9623313225c3b06f8c92fcb17844a2b2c5b13235bb",
-    "reporting": "sha256:6db92e1ab81dbfa1dc9fa2f1fe892cead7ba299eb99a552cea181f973673055a",
-    "bundle": "sha256:a68de24a60206ff7b1158a0c19cf52248f3169bacecdd1f20fc419d6b028170b"
+    "prompts": "sha256:1fcf3a9c32581072a91d00adf3b7b86a7c5cc3dfe885f8a5ac7b9f981905b2ef",
+    "tool_surface": "sha256:ff7cadcf5da9721d05ff6b0d1df539f5a3ad9d10e6dfa0ee6b7c5259f707f33e",
+    "reporting": "sha256:2eaac8eb2764917023d757bdebecfef0f2e9c402113c30df73cf682a1a65945e",
+    "bundle": "sha256:a9ad5759afa26f06a85c103188b3dbeae1ee0d81bdfebfcf60e21b1cb23717a9"
   }
 }
