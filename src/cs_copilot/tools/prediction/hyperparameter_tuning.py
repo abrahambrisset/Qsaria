@@ -17,9 +17,12 @@ from typing import Any, Callable, Dict, Iterable, Mapping, Optional
 from pydantic_core import PydanticUndefined
 
 from .qsar_contracts import (
+    DEFAULT_SKLEARN_SEARCH_TRIALS,
     ChempropConfig,
     LightGBMConfig,
+    SklearnConfig,
     TabICLConfig,
+    sklearn_tuning_parameters,
     validate_tuning_objective_compatibility,
 )
 
@@ -307,6 +310,7 @@ TUNING_ENGINE_CATALOG: Dict[str, TuningEngineSpec] = {
         family="optuna",
         sampler={"name": "TPESampler", "multivariate": False},
         backend_availability={
+            "sklearn": {"status": "supported", "detail": "Estimator-specific scikit-learn search."},
             "lightgbm": {"status": "supported", "detail": "LightGBM Optuna adapter."},
             "chemprop": {"status": "not_connected", "detail": "Chemprop uses native HyperOpt."},
             "tabicl": {"status": "unsupported", "detail": "TabICL has no tuning adapter."},
@@ -322,6 +326,7 @@ TUNING_ENGINE_CATALOG: Dict[str, TuningEngineSpec] = {
         family="optuna",
         sampler={"name": "TPESampler", "multivariate": True, "group": False},
         backend_availability={
+            "sklearn": {"status": "unsupported", "detail": "scikit-learn uses independent TPE."},
             "lightgbm": {"status": "supported", "detail": "LightGBM Optuna adapter."},
             "chemprop": {
                 "status": "not_connected",
@@ -337,6 +342,7 @@ TUNING_ENGINE_CATALOG: Dict[str, TuningEngineSpec] = {
         description="Chemprop native hpopt workflow using Ray Tune and HyperOpt.",
         family="chemprop",
         backend_availability={
+            "sklearn": {"status": "unsupported", "detail": "scikit-learn uses Optuna."},
             "lightgbm": {"status": "unsupported", "detail": "LightGBM uses Optuna adapters."},
             "chemprop": {"status": "native", "detail": "Chemprop native HPO adapter."},
             "tabicl": {"status": "unsupported", "detail": "TabICL has no tuning adapter."},
@@ -472,10 +478,60 @@ TABICL_SPECS = (
 
 
 _PUBLIC_BACKEND_MODELS = {
+    "sklearn": SklearnConfig,
     "lightgbm": LightGBMConfig,
     "chemprop": ChempropConfig,
     "tabicl": TabICLConfig,
 }
+
+SKLEARN_SPECS = tuple(
+    HyperparameterSpec(
+        name,
+        description,
+        space["type"],
+        tuning_supported=True,
+        default_tuning=name in sklearn_tuning_parameters("random_forest", "regression"),
+        search_space=space,
+        engines=("optuna_tpe",),
+    )
+    for name, description, space in (
+        (
+            "n_estimators",
+            "Number of trees in the random forest.",
+            {"type": "int", "low": 50, "high": 250},
+        ),
+        (
+            "max_depth",
+            "Maximum depth of a random forest tree.",
+            {"type": "int", "low": 2, "high": 24},
+        ),
+        (
+            "min_samples_leaf",
+            "Minimum samples in a random forest leaf.",
+            {"type": "int", "low": 1, "high": 10},
+        ),
+        (
+            "C",
+            "Inverse regularization strength for SVM or logistic regression.",
+            {"type": "float", "low": 0.1, "high": 100.0, "log": True},
+        ),
+        (
+            "gamma",
+            "Nonlinear SVM kernel coefficient.",
+            {"type": "float", "low": 0.0001, "high": 1.0, "log": True},
+        ),
+        (
+            "epsilon",
+            "Width of the SVR epsilon-insensitive tube.",
+            {"type": "float", "low": 0.01, "high": 1.0, "log": True},
+        ),
+        (
+            "alpha",
+            "Ridge regression penalty strength.",
+            {"type": "float", "low": 0.01, "high": 100.0, "log": True},
+        ),
+    )
+)
 
 
 def _typed_parameter_catalog(
@@ -523,6 +579,36 @@ def _typed_parameter_catalog(
 
 
 BACKEND_TUNING_CATALOG: Dict[str, Dict[str, Any]] = {
+    "sklearn": {
+        "contract_version": HYPERPARAMETER_CONTRACT_VERSION,
+        "backend_name": "sklearn",
+        "default_estimator": SklearnConfig.model_fields["estimator"].default,
+        "supports_hyperparameter_tuning": True,
+        "default_engine": "optuna_tpe",
+        "supported_engines": ["optuna_tpe"],
+        "default_trials": DEFAULT_SKLEARN_SEARCH_TRIALS,
+        "default_objectives": {
+            "regression": {"metric": "rmse", "direction": "minimize", "subset": "all"},
+            "classification": {
+                "metric": "balanced_accuracy",
+                "direction": "maximize",
+                "subset": "all",
+            },
+            "multiclass_classification": {
+                "metric": "balanced_accuracy",
+                "direction": "maximize",
+                "subset": "all",
+            },
+        },
+        "default_parameters_by_estimator": {
+            estimator: {
+                task: list(sklearn_tuning_parameters(estimator, task))
+                for task in ("regression", "classification", "multiclass_classification")
+            }
+            for estimator in ("random_forest", "svm", "ridge", "dummy")
+        },
+        "parameters": _typed_parameter_catalog("sklearn", SKLEARN_SPECS),
+    },
     "lightgbm": {
         "contract_version": HYPERPARAMETER_CONTRACT_VERSION,
         "backend_name": "lightgbm",
@@ -754,7 +840,7 @@ def normalize_tuning_config(
     )
 
 
-def _suggest_lightgbm_parameter(trial: Any, name: str, space: Mapping[str, Any]) -> Any:
+def _suggest_numeric_parameter(trial: Any, name: str, space: Mapping[str, Any]) -> Any:
     kind = str(space.get("type") or "")
     low = space.get("low")
     high = space.get("high")
@@ -765,7 +851,7 @@ def _suggest_lightgbm_parameter(trial: Any, name: str, space: Mapping[str, Any])
     raise HyperparameterTuningError(f"Unsupported search-space type `{kind}` for `{name}`.")
 
 
-def _resolved_lightgbm_space(
+def _resolved_parameter_space(
     *,
     specs: Mapping[str, Mapping[str, Any]],
     config: TuningConfig,
@@ -828,11 +914,16 @@ def _multivariate_leaf_parameterization_metadata(
     }
 
 
-class LightGBMOptunaAdapter:
-    """LightGBM bridge for the shared Optuna/TPE engine family."""
+class OptunaTuningAdapter:
+    """Sequential Optuna search using one backend's declared numeric parameter spaces."""
 
     engine_name = "optuna_tpe"
-    supported_engine_names = ("optuna_tpe", "optuna_tpe_multivariate")
+
+    def __init__(self, backend_name: str):
+        self.backend_name = backend_name
+        self.supported_engine_names = tuple(
+            describe_backend_hyperparameters(backend_name)["supported_engines"]
+        )
 
     def validate(self, config: TuningConfig) -> None:
         if config.engine not in self.supported_engine_names:
@@ -840,7 +931,7 @@ class LightGBMOptunaAdapter:
                 f"Expected one of {self.supported_engine_names}, got {config.engine}."
             )
         if config.objective is None:
-            raise HyperparameterTuningError("LightGBM tuning requires an objective.")
+            raise HyperparameterTuningError(f"{self.backend_name} tuning requires an objective.")
 
     @staticmethod
     def _build_sampler(optuna: Any, config: TuningConfig) -> Any:
@@ -879,7 +970,7 @@ class LightGBMOptunaAdapter:
             )
         if not config.parameters:
             return TuningStudySummary(
-                backend_name="lightgbm",
+                backend_name=self.backend_name,
                 engine=str(config.engine),
                 status="skipped",
                 objective=config.objective.as_dict(),
@@ -891,18 +982,22 @@ class LightGBMOptunaAdapter:
         try:
             import optuna
         except ImportError as exc:  # pragma: no cover - dependency contract test covers this
-            raise HyperparameterTuningError("Optuna is required for LightGBM tuning.") from exc
+            raise HyperparameterTuningError(
+                f"Optuna is required for {self.backend_name} tuning."
+            ) from exc
 
-        specs = _specs("lightgbm")
+        specs = _specs(self.backend_name)
         parameter_names = tuple(name for name in specs if name in config.parameters)
-        uses_leaf_capacity_coordinate = _uses_multivariate_leaf_parameterization(config)
+        uses_leaf_capacity_coordinate = (
+            self.backend_name == "lightgbm" and _uses_multivariate_leaf_parameterization(config)
+        )
         leaf_space = (
-            _resolved_lightgbm_space(specs=specs, config=config, name="num_leaves")
+            _resolved_parameter_space(specs=specs, config=config, name="num_leaves")
             if uses_leaf_capacity_coordinate
             else None
         )
         if leaf_space is not None:
-            depth_space = _resolved_lightgbm_space(
+            depth_space = _resolved_parameter_space(
                 specs=specs,
                 config=config,
                 name="max_depth",
@@ -939,7 +1034,7 @@ class LightGBMOptunaAdapter:
             params = dict(fixed_parameters)
             tuning_coordinates: Dict[str, Any] = {}
             for name in parameter_names:
-                space = _resolved_lightgbm_space(specs=specs, config=config, name=name)
+                space = _resolved_parameter_space(specs=specs, config=config, name=name)
                 if name == "max_depth" and "num_leaves" in fixed_parameters:
                     required_depth = math.ceil(math.log2(int(fixed_parameters["num_leaves"])))
                     space["low"] = max(int(space["low"]), required_depth)
@@ -966,7 +1061,7 @@ class LightGBMOptunaAdapter:
                     lower, upper = _leaf_bounds_for_depth(space, max_depth=max_depth)
                     space["low"] = lower
                     space["high"] = upper
-                params[name] = _suggest_lightgbm_parameter(trial, name, space)
+                params[name] = _suggest_numeric_parameter(trial, name, space)
             trial.set_user_attr(
                 "resolved_params",
                 {name: params[name] for name in parameter_names},
@@ -986,7 +1081,7 @@ class LightGBMOptunaAdapter:
             objective_value = outcome.get("objective")
             if objective_value is None:
                 raise HyperparameterTuningError(
-                    "A LightGBM trial did not produce an objective score."
+                    f"A {self.backend_name} trial did not produce an objective score."
                 )
             trial.set_user_attr("metrics", outcome.get("metrics") or {})
             trial.set_user_attr("diagnostics", outcome.get("diagnostics") or {})
@@ -1021,7 +1116,7 @@ class LightGBMOptunaAdapter:
         completed = [item for item in trial_rows if item["state"] == "complete"]
         if not completed:
             return TuningStudySummary(
-                backend_name="lightgbm",
+                backend_name=self.backend_name,
                 engine=str(config.engine),
                 status="failed",
                 objective=config.objective.as_dict(),
@@ -1030,13 +1125,13 @@ class LightGBMOptunaAdapter:
                 failed_trials=len(trial_rows),
                 trials=tuple(trial_rows),
                 parameterization=parameterization,
-                reason="No LightGBM tuning trial completed successfully.",
+                reason=f"No {self.backend_name} tuning trial completed successfully.",
             )
         best = study.best_trial
         best_row = next(item for item in trial_rows if item["number"] == best.number)
         best_row["params"] = {**fixed_parameters, **best_row["params"]}
         return TuningStudySummary(
-            backend_name="lightgbm",
+            backend_name=self.backend_name,
             engine=str(config.engine),
             status="completed",
             objective=config.objective.as_dict(),
@@ -1047,6 +1142,13 @@ class LightGBMOptunaAdapter:
             trials=tuple(trial_rows),
             parameterization=parameterization,
         )
+
+
+class LightGBMOptunaAdapter(OptunaTuningAdapter):
+    """Existing LightGBM entry point for the shared Optuna/TPE search."""
+
+    def __init__(self):
+        super().__init__("lightgbm")
 
 
 class ChempropHpoptAdapter:

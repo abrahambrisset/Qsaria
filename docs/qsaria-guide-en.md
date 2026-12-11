@@ -15,7 +15,7 @@ cheminformatics and QSAR workflows.
 The QSAR subsystem is separated from the rest of the app. It handles:
 
 - QSAR dataset curation;
-- Chemprop, LightGBM, and TabICL model training;
+- scikit-learn, Chemprop, LightGBM, and TabICL model training;
 - explicit benchmarking;
 - model registry and catalog persistence;
 - inference with persisted models;
@@ -311,7 +311,7 @@ Typical QSAR training outputs:
 
 - curated dataset;
 - curation report JSON;
-- tabular feature files for LightGBM or TabICL;
+- tabular feature files for scikit-learn, LightGBM or TabICL;
 - training summary JSON;
 - test predictions;
 - plots;
@@ -542,6 +542,14 @@ Prompts:
 - forces CPU by default in this project to avoid wasted time on LightGBM GPU
   attempts when OpenCL is unavailable.
 
+### Scikit-learn
+
+Use `train_qsar_model` with `backend.name="sklearn"`. Choose `random_forest`,
+`svm`, `ridge`, or `dummy` on numeric features. The task determines the estimator.
+For classification, the `ridge` family uses L2 logistic regression. The
+[modeling protocol guide](modeling-protocol.md#train-and-compare-scikit-learn-models)
+includes complete training and benchmark requests.
+
 ### TabICL
 
 - input: tabular dataset;
@@ -553,7 +561,8 @@ Prompts:
 
 - prediction-only backend;
 - combines catalog models;
-- provides simple uncertainty through component disagreement.
+- supports regression means and medians, classifier majority votes, and class-probability soft votes;
+- reports component disagreement where available.
 
 ## 10. Model Governance
 
@@ -587,7 +596,7 @@ Practical rule:
 | How well does the model predict on one held-out sample? | `standard_qsar` (random 80/10/10) or a custom `holdout` | One core fit |
 | How much does the score vary across splits? | `repeated_holdout` with random, scaffold or cluster partitions | One core fit per repeat |
 | How well does the model predict across development rows? | Random `cross_validation`, with an optional reserved test set | One core fit per fold and repeat, plus an optional final development fit |
-| How well does an inner tuning procedure transfer to unseen molecules or cores? | LightGBM `nested_cv`, with random or scaffold folds | Outer folds × (inner folds + 1) fits for a fixed configuration |
+| How well does an inner tuning procedure transfer to unseen molecules or cores? | LightGBM or scikit-learn `nested_cv`, with random or scaffold folds | Outer folds × (inner folds + 1) fits for a fixed configuration |
 | How do I train a selected configuration for deployment? | `full_train` | One fit on the supplied rows. Evaluation requires independent labels. |
 
 With tuning, each candidate adds fits on the validation partitions used for

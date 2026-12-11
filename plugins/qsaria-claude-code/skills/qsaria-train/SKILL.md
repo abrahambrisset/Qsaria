@@ -66,6 +66,12 @@ Stop before persistence when the effective workflow contradicts the delegated
 contract. Never change backend, split, seed, validation, representation, or
 method after failure.
 
+For a scikit-learn request, call `qsaria_training_train_qsar_model` with
+`backend.name="sklearn"` and the requested `backend.estimator` from
+`random_forest`, `svm`, `ridge`, or `dummy`. The `ridge` family uses Ridge
+regression or L2 logistic classification. In a benchmark, include `sklearn` in
+`backends` and specify the desired `sklearn_estimators`.
+
 For an evaluation-only nested CV run, hand the outer out-of-fold metrics,
 predictions, and fold manifest directly to Report. Registry handles a later
 deployment fit only when that fit produces a model.

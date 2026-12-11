@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 
+import numpy as np
 import pandas as pd
 import pytest
 
@@ -17,6 +18,7 @@ from cs_copilot.tools.prediction.backend_capabilities import BackendCapabilities
 from cs_copilot.tools.prediction.catalog import PredictionModelCatalog
 from cs_copilot.tools.prediction.ensemble_backend import EnsembleBackend
 from cs_copilot.tools.prediction.ensemble_toolkit import EnsembleToolkit
+from cs_copilot.tools.prediction.prediction_rows import ROW_ID
 
 
 class FakeBackend(PredictionBackend):
@@ -39,9 +41,9 @@ class FakeBackend(PredictionBackend):
 
     def predict_from_csv(self, input_csv, model_record, preds_path, *, return_uncertainty=False):
         df = pd.read_csv(input_csv)
-        pd.DataFrame({"prediction": df["x"].astype(float) + self.offset}).to_csv(
-            preds_path, index=False
-        )
+        predictions = df[[ROW_ID]].copy() if ROW_ID in df else pd.DataFrame(index=df.index)
+        predictions["prediction"] = df["x"].astype(float) + self.offset
+        predictions.to_csv(preds_path, index=False)
         return {"predictions_path": preds_path}
 
     def train_model(self, request):
@@ -544,3 +546,214 @@ def test_ensemble_catalog_inspection_is_non_mutating():
 
     assert result["models_inspected"] == 0
     assert catalog.refresh_calls == [False]
+
+
+def test_soft_vote_aligns_binary_scores_by_the_recorded_positive_class(tmp_path, monkeypatch):
+    from cs_copilot.tools.prediction import ensemble_toolkit
+
+    monkeypatch.setattr(ensemble_toolkit, "DEFAULT_INTERNAL_MODEL_ROOT", tmp_path / "internal")
+    members = []
+    for model, backend, labels in [
+        ("a", "fake_classifier", ["inactive", "active"]),
+        ("b", "fake_classifier2", ["active", "inactive"]),
+    ]:
+        path = tmp_path / model
+        path.touch()
+        members.append(
+            _record(
+                model,
+                backend,
+                path,
+                target="endpoint",
+                task_type="classification",
+                inference_profile={"class_labels": labels},
+            )
+        )
+    catalog = PredictionModelCatalog(records=members, source_path=tmp_path / "catalog.json")
+    catalog.save()
+    toolkit = EnsembleToolkit(catalog)
+    toolkit.backends = {
+        "fake_classifier": BinaryFakeBackend(["active", "active"], [0.8, 0.6]),
+        "fake_classifier2": BinaryFakeBackend(["inactive", "inactive"], [0.7, 0.9]),
+    }
+    toolkit.ensemble_backend = EnsembleBackend(
+        backends=toolkit.backends, backend_capabilities=FAKE_CAPABILITIES
+    )
+    result = toolkit.create_ensemble_from_catalog(
+        target="endpoint",
+        task_type="classification",
+        model_ids=["a", "b"],
+        aggregation_strategy="soft_vote",
+    )
+    record = catalog.get_model(result["model_id"])
+    pd.DataFrame({"smiles": ["CC", "CO"]}).to_csv(tmp_path / "input.csv", index=False)
+    toolkit.ensemble_backend.predict_from_csv(
+        str(tmp_path / "input.csv"), record, str(tmp_path / "preds.csv")
+    )
+    frame = pd.read_csv(tmp_path / "preds.csv")
+    np.testing.assert_allclose(frame["positive_probability"], [0.55, 0.35])
+    assert frame["prediction"].tolist() == ["active", "inactive"]
+    toolkit.backends["fake_classifier2"].positive_probability[0] = 2.0
+    with pytest.raises(Exception, match="Invalid per-class probabilities"):
+        toolkit.ensemble_backend.predict_from_csv(
+            str(tmp_path / "input.csv"), record, str(tmp_path / "preds.csv")
+        )
+
+
+@pytest.mark.parametrize(
+    ("task_type", "strategy", "classes"),
+    [
+        ("regression", "mean", []),
+        ("classification", "soft_vote", [-1, 1]),
+        ("multiclass_classification", "soft_vote", ["low", "medium", "high"]),
+    ],
+)
+def test_sklearn_members_roundtrip_from_smiles(tmp_path, monkeypatch, task_type, strategy, classes):
+    from cs_copilot.tools.features.molecular_feature_toolkit import MolecularFeatureToolkit
+    from cs_copilot.tools.prediction import catalog as catalog_module
+    from cs_copilot.tools.prediction import ensemble_toolkit, model_registry_toolkit
+    from cs_copilot.tools.prediction.backend_factory import build_default_prediction_backends
+    from cs_copilot.tools.prediction.model_registry_toolkit import ModelRegistryToolkit
+    from cs_copilot.tools.prediction.prediction_inference_toolkit import PredictionInferenceToolkit
+    from cs_copilot.tools.prediction.qsar_training_policy import safe_slug
+    from cs_copilot.tools.prediction.sklearn_backend import SklearnBackend, SklearnRunRequest
+    from cs_copilot.tools.prediction.training_orchestration import (
+        classification_probabilities_from_frame,
+    )
+
+    for module in (ensemble_toolkit, model_registry_toolkit, catalog_module):
+        monkeypatch.setattr(module, "DEFAULT_INTERNAL_MODEL_ROOT", tmp_path / "internal")
+    smiles = [
+        "C",
+        "CC",
+        "CCC",
+        "CCCC",
+        "CO",
+        "CCO",
+        "CCCO",
+        "CCN",
+        "O",
+        "CN",
+        "CNC",
+        "C=O",
+        "CC=O",
+        "C#N",
+        "C1CC1",
+    ]
+    raw = pd.DataFrame({"smiles": smiles})
+    raw.to_csv(tmp_path / "smiles.csv", index=False)
+    features_path = tmp_path / "features.csv"
+    MolecularFeatureToolkit().smiles_to_morgan_fingerprints(
+        str(tmp_path / "smiles.csv"),
+        output_csv=str(features_path),
+        fingerprint_kind="count",
+        feature_prefix="cfp_",
+        n_jobs=1,
+    )
+    features = pd.read_csv(features_path)
+    columns = [c for c in features if c.startswith("cfp_") and features[c].nunique() > 1]
+    features["endpoint"] = (
+        [classes[i % len(classes)] for i in range(len(raw))]
+        if classes
+        else np.arange(len(raw)) * 0.3
+    )
+    features.to_csv(features_path, index=False)
+    catalog_file = tmp_path / "catalog.json"
+    catalog = PredictionModelCatalog(records=[], source_path=catalog_file)
+    backends = build_default_prediction_backends()
+    agent = SimpleNamespace(session_state={})
+    registry = ModelRegistryToolkit(backends=backends, catalog=catalog)
+    members = []
+    for estimator in ("random_forest", "svm"):
+        run = SklearnRunRequest(
+            train_csv=str(features_path),
+            output_dir=str(tmp_path / estimator),
+            task_type=task_type,
+            estimator=estimator,
+            target_columns=["endpoint"],
+            feature_columns=columns,
+            final_refit=True,
+            **({"n_estimators": 8} if estimator == "random_forest" else {}),
+        )
+        trained = SklearnBackend().train_model(run)
+        registry.register_model(
+            model_id=estimator,
+            backend_name="sklearn",
+            model_path=trained["model_path"],
+            task_type=task_type,
+            target_columns=["endpoint"],
+            agent=agent,
+            inference_profile={
+                "estimator": estimator,
+                "class_labels": trained["class_labels"],
+                "representation_name": "morgan_count_only",
+                "feature_columns": columns,
+            },
+        )
+        saved = registry.persist_registered_model(estimator, agent=agent)
+        members.append(registry.catalog.get_model(saved["model_id"]))
+    toolkit = EnsembleToolkit(registry.catalog)
+    created = toolkit.create_ensemble_from_catalog(
+        target="endpoint", task_type=task_type, aggregation_strategy=strategy
+    )
+    assert {item["estimator"] for item in created["components"]} == {"random_forest", "svm"}
+    reloaded = EnsembleToolkit(PredictionModelCatalog.load(str(catalog_file)))
+    summary = reloaded.summarize_ensemble(created["model_id"])
+    assert {item["estimator"] for item in summary["components"]} == {"random_forest", "svm"}
+    # Repeat a molecule and reorder inputs to verify the join by source row after reload.
+    positions = [3, 0, 3, 5, 6, 8]
+    evaluation = features.iloc[positions][["smiles", "endpoint"]].copy()
+    evaluation["prediction"] = "old output"
+    evaluation.to_csv(tmp_path / "evaluation.csv", index=False)
+    report = reloaded.evaluate_ensemble_on_dataset(
+        created["model_id"],
+        str(tmp_path / "evaluation.csv"),
+        "endpoint",
+        evaluation_kind="training_like_or_potentially_leaky",
+    )
+    result = pd.read_csv(report["ensemble_predictions_path"])
+    assert result["input__prediction"].tolist() == ["old output"] * len(positions)
+    assert result[ROW_ID].tolist() == list(range(len(positions)))
+    assert report["ensemble_metrics"]["model"] == f"ensemble_{strategy}"
+    # Predict from the original prepared descriptors independently of ensemble featurization.
+    reference_input = features.iloc[positions][columns]
+    reference_input.to_csv(tmp_path / "reference.csv", index=False)
+    registry = ModelRegistryToolkit(backends=backends, catalog=reloaded.catalog)
+    session = SimpleNamespace(session_state={})
+    inference = PredictionInferenceToolkit(backends=backends, registry_toolkit=registry)
+    predicted = inference.predict_from_csv(
+        created["model_id"],
+        str(tmp_path / "reference.csv"),
+        preds_path=str(tmp_path / "descriptor_only.csv"),
+        materialized_input_path=str(tmp_path / "descriptor_input.csv"),
+        agent=session,
+    )
+    descriptor_only = pd.read_csv(predicted["preds_path"])
+    pd.testing.assert_series_equal(result["prediction"], descriptor_only["prediction"])
+    references = []
+    for member in members:
+        ref_csv = tmp_path / f"{member.model_id}-reference.csv"
+        SklearnBackend().predict_from_csv(str(tmp_path / "reference.csv"), member, str(ref_csv))
+        reference = pd.read_csv(ref_csv)
+        pd.testing.assert_series_equal(
+            result[f"prediction_{safe_slug(member.model_id)}"],
+            reference["prediction"],
+            check_names=False,
+        )
+        references.append(reference)
+    if classes:
+        labels = members[0].inference_profile["class_labels"]
+        expected = np.mean(
+            [classification_probabilities_from_frame(ref, labels).to_numpy() for ref in references],
+            axis=0,
+        )
+        np.testing.assert_allclose(
+            classification_probabilities_from_frame(result, labels), expected
+        )
+        assert result["prediction"].tolist() == [labels[index] for index in expected.argmax(axis=1)]
+        metric = "brier_score" if len(classes) == 2 else "log_loss"
+        assert report["ensemble_metrics"][metric] is not None
+    else:
+        np.testing.assert_allclose(
+            result["prediction"], np.mean([r["prediction"] for r in references], axis=0)
+        )

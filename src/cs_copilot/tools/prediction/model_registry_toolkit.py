@@ -1717,11 +1717,18 @@ class ModelRegistryToolkit(Toolkit):
             or (current.inference_profile or {}).get("representation_name")
             or (current.selection_hints or {}).get("representation_name")
         )
+        catalog_family = current.backend_name
+        if catalog_family == "sklearn":
+            estimator = (current.inference_profile or {}).get("estimator") or summary_payload.get(
+                "estimator"
+            )
+            if estimator:
+                catalog_family = f"sklearn_{estimator}"
         canonical_model_id = _canonical_model_id(
             endpoint=endpoint_name,
             dataset=dataset_name,
             protocol=str(protocol_name or "protocol"),
-            backend=current.backend_name,
+            backend=catalog_family,
             representation=representation_name,
             version=str(resolved_version),
             trained_at=trained_at,
@@ -1735,7 +1742,7 @@ class ModelRegistryToolkit(Toolkit):
             endpoint=endpoint_name,
             dataset=dataset_name,
             protocol=str(protocol_name or "protocol"),
-            backend=current.backend_name,
+            backend=catalog_family,
             representation=representation_name,
             version=str(resolved_version),
         )

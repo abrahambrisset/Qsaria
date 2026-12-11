@@ -17,21 +17,19 @@ from agno.tools.toolkit import Toolkit
 from .backend import PredictionModelRecord, PredictionTaskSpec
 from .backend_capabilities import backend_supports_component_orchestration
 from .catalog import DEFAULT_INTERNAL_MODEL_ROOT, PredictionModelCatalog
-from .chemprop_backend import ChempropBackend
 from .ensemble_backend import EnsembleBackend
-from .lightgbm_backend import LightGBMBackend
+from .prediction_rows import align_rows, merge_fresh_predictions, prediction_input
 from .qsar_response_compaction import (
     compact_applicability_domain_for_response,
-    compact_inference_profile_for_response,
     compact_training_data_summary_for_response,
 )
 from .qsar_training_policy import project_now, safe_slug
-from .tabicl_backend import TabICLBackend
 from .training_orchestration import (
+    classification_probabilities_from_frame,
     compute_classification_metrics,
     compute_regression_metrics,
     is_classification_task,
-    is_multiclass_task,
+    label_key,
 )
 
 ABLATION_REPRESENTATIONS = {"morgan_only", "rdkit_all"}
@@ -308,12 +306,8 @@ class EnsembleToolkit(Toolkit):
     def __init__(self, catalog: Optional[PredictionModelCatalog] = None):
         super().__init__("ensemble_prediction")
         self.catalog = catalog or PredictionModelCatalog.load()
-        self.backends = {
-            "chemprop": ChempropBackend(),
-            "lightgbm": LightGBMBackend(),
-            "tabicl": TabICLBackend(),
-        }
-        self.ensemble_backend = EnsembleBackend(backends=self.backends)
+        self.ensemble_backend = EnsembleBackend()
+        self.backends = self.ensemble_backend.backends
         self.register(self.inspect_ensemble_candidates)
         self.register(self.create_ensemble_from_catalog)
         self.register(self.evaluate_ensemble_on_dataset)
@@ -375,12 +369,19 @@ class EnsembleToolkit(Toolkit):
             reasons.append("Has random-split validation evidence only.")
         else:
             reasons.append("No direct validation metric was extracted; usable only with caution.")
+        estimator = record.inference_profile.get("estimator") or record.training_data_summary.get(
+            "estimator"
+        )
+        diversity_key = ":".join(
+            filter(None, (record.backend_name, estimator, representation_slug))
+        )
         evidence = {
             "model_id": record.model_id,
             "display_name": record.display_name or record.model_id,
             "backend_name": record.backend_name,
             "representation_name": representation,
-            "representation_key": f"{record.backend_name}:{representation_slug}",
+            "representation_key": diversity_key,
+            "estimator": estimator,
             "task_type": record.task.task_type,
             "target_columns": list(record.task.target_columns),
             "status": record.status,
@@ -411,6 +412,8 @@ class EnsembleToolkit(Toolkit):
             "component_slug": safe_slug(record.model_id) or record.model_id,
             "display_name": record.display_name or record.model_id,
             "backend_name": record.backend_name,
+            "estimator": evidence.get("estimator"),
+            "representation_name": evidence.get("representation_name"),
             "model_path": record.model_path,
             "metadata_path": record.metadata_path,
             "status": record.status,
@@ -429,7 +432,7 @@ class EnsembleToolkit(Toolkit):
             "training_data_summary": compact_training_data_summary_for_response(
                 record.training_data_summary
             ),
-            "inference_profile": compact_inference_profile_for_response(record.inference_profile),
+            "inference_profile": record.inference_profile,
             "selection_hints": record.selection_hints,
             "applicability_domain": compact_applicability_domain_for_response(
                 record.applicability_domain
@@ -506,7 +509,7 @@ class EnsembleToolkit(Toolkit):
                 if key in seen_keys:
                     evidence["selection_decision"] = "excluded"
                     evidence["selection_reason"] = (
-                        "Redundant backend/representation combination for V1 default selection."
+                        "Redundant estimator and representation combination."
                     )
                     continue
                 selected.append(records_by_id[evidence["model_id"]])
@@ -545,19 +548,15 @@ class EnsembleToolkit(Toolkit):
         display_name: Optional[str] = None,
         agent: Optional[Agent] = None,
     ) -> Dict[str, Any]:
-        """Create and persist a post-hoc ensemble from compatible catalog models."""
+        """Combine registered models by median/mean for regression or majority_vote/soft_vote for classification."""
         task_is_classification = is_classification_task(task_type)
-        if task_is_classification and is_multiclass_task(task_type):
-            raise ValueError(
-                "Ensemble multiclass classification is not enabled in this QSARIA version."
-            )
         if task_is_classification and aggregation_strategy == "median":
             aggregation_strategy = "majority_vote"
         if task_is_classification:
-            if aggregation_strategy != "majority_vote":
-                raise ValueError("Classification ensembles support only majority_vote aggregation.")
-        elif aggregation_strategy != "median":
-            raise ValueError("Regression ensembles support only median aggregation.")
+            if aggregation_strategy not in {"majority_vote", "soft_vote"}:
+                raise ValueError("Classification aggregation must be majority_vote or soft_vote.")
+        elif aggregation_strategy not in {"median", "mean"}:
+            raise ValueError("Regression aggregation must be median or mean.")
         self.catalog.refresh_from_internal_store(persist=False)
         model_ids = _coerce_list(model_ids)
         selected, selected_evidence, all_evidence = self._select_components(
@@ -569,6 +568,23 @@ class EnsembleToolkit(Toolkit):
         if not selected:
             raise ValueError("No compatible components were selected for the ensemble.")
 
+        slugs = [safe_slug(record.model_id) for record in selected]
+        if len(set(slugs)) != len(slugs):
+            raise ValueError("Ensemble components must have unique identifiers.")
+        class_labels: List[Any] = []
+        if task_is_classification:
+            for record in selected:
+                labels = list(record.inference_profile.get("class_labels") or [])
+                if aggregation_strategy == "soft_vote" and len(labels) < 2:
+                    raise ValueError(f"Soft voting requires class labels for {record.model_id}.")
+                if labels and not class_labels:
+                    class_labels = labels
+                elif labels and {label_key(v) for v in labels} != {
+                    label_key(v) for v in class_labels
+                }:
+                    raise ValueError(
+                        "Selected classification components do not share the same class labels."
+                    )
         now = project_now()
         target_slug = safe_slug(target) or "target"
         model_id = (
@@ -584,20 +600,6 @@ class EnsembleToolkit(Toolkit):
             self._component_payload(record, evidence)
             for record, evidence in zip(selected, selected_evidence, strict=False)
         ]
-        class_labels: List[Any] = []
-        if task_is_classification:
-            for record in selected:
-                labels = list((record.inference_profile or {}).get("class_labels") or [])
-                if labels and not class_labels:
-                    class_labels = labels
-                elif labels and class_labels and list(labels) != class_labels:
-                    raise ValueError(
-                        "Selected classification components do not share the same class labels."
-                    )
-            if len(class_labels) > 2:
-                raise ValueError(
-                    "Ensemble multiclass classification is not enabled in this QSARIA version."
-                )
         ensemble_payload = {
             "schema_version": 1,
             "ensemble_kind": (
@@ -696,6 +698,7 @@ class EnsembleToolkit(Toolkit):
         return {
             "created": True,
             "catalog_persisted": True,
+            "aggregation_strategy": aggregation_strategy,
             "model_id": model_id,
             "backend_name": "ensemble",
             "status": "workflow_demo",
@@ -706,7 +709,11 @@ class EnsembleToolkit(Toolkit):
             "selection_report_path": str(report_path.resolve()),
             "component_count": len(components),
             "components": [
-                {"model_id": item["model_id"], "backend_name": item["backend_name"]}
+                {
+                    "model_id": item["model_id"],
+                    "backend_name": item["backend_name"],
+                    "estimator": item.get("estimator"),
+                }
                 for item in components
             ],
             "known_metrics": {},
@@ -779,7 +786,11 @@ class EnsembleToolkit(Toolkit):
             "model_path": record.model_path,
             "metadata_path": record.metadata_path,
             "aggregation_strategy": payload.get("aggregation_strategy"),
-            "official_prediction": "ensemble_prediction_median",
+            "official_prediction": (
+                "ensemble_prediction_class"
+                if is_classification_task(record.task.task_type)
+                else f"ensemble_prediction_{payload['aggregation_strategy']}"
+            ),
             "uncertainty_strategy": payload.get("uncertainty_strategy"),
             "created_from": payload.get("created_from"),
             "created_at": payload.get("created_at"),
@@ -796,7 +807,10 @@ class EnsembleToolkit(Toolkit):
                     "model_id": item.get("model_id"),
                     "backend_name": item.get("backend_name"),
                     "status": item.get("status"),
-                    "representation_name": item.get("representation_name"),
+                    "estimator": item.get("estimator")
+                    or item.get("inference_profile", {}).get("estimator"),
+                    "representation_name": item.get("representation_name")
+                    or item.get("inference_profile", {}).get("representation_name"),
                     "evidence_tier": item.get("evidence_tier"),
                     "selection_reason": item.get("selection_reason"),
                 }
@@ -830,17 +844,23 @@ class EnsembleToolkit(Toolkit):
         eval_dir.mkdir(parents=True, exist_ok=True)
         preds_path = eval_dir / "ensemble_predictions.csv"
 
+        source = pd.read_csv(Path(test_csv).expanduser())
+        if target_column not in source:
+            raise ValueError(f"Target column `{target_column}` is missing from evaluation dataset.")
+        targets = list(dict.fromkeys([target_column, *record.task.target_columns]))
+        prepared = prediction_input(source, targets)
+        if smiles_column in prepared and smiles_column != "smiles":
+            prepared["smiles"] = prepared[smiles_column]
+        eval_input = eval_dir / "prediction_input.csv"
+        prepared.to_csv(eval_input, index=False)
         result = self.ensemble_backend.predict_from_csv(
-            input_csv=test_csv,
+            input_csv=str(eval_input),
             model_record=record,
             preds_path=str(preds_path),
         )
-        source = pd.read_csv(Path(test_csv).expanduser())
-        predictions = pd.read_csv(preds_path)
-        if target_column not in source.columns:
-            raise ValueError(f"Target column `{target_column}` is missing from evaluation dataset.")
-        comparison = pd.concat(
-            [source.reset_index(drop=True), predictions.reset_index(drop=True)], axis=1
+        predictions = align_rows(prepared, pd.read_csv(preds_path))
+        comparison = merge_fresh_predictions(
+            source, prepared, predictions, targets, observed_targets=[target_column]
         )
         comparison.to_csv(preds_path, index=False)
 
@@ -848,11 +868,15 @@ class EnsembleToolkit(Toolkit):
             column for column in predictions.columns if column.startswith("prediction_")
         ]
         metrics_rows = []
+        ensemble_name = f"ensemble_{ensemble_payload['aggregation_strategy']}"
         task_is_classification = is_classification_task(record.task.task_type)
         if task_is_classification:
             labels = ensemble_payload.get("class_labels") or None
             for column in prediction_columns:
                 component = column.removeprefix("prediction_")
+                component_frame = align_rows(
+                    prepared, pd.read_csv(result["component_prediction_paths"][component])
+                )
                 metrics_rows.append(
                     {
                         "model": component,
@@ -860,6 +884,9 @@ class EnsembleToolkit(Toolkit):
                             source[target_column],
                             predictions[column],
                             class_labels=labels,
+                            class_probabilities=classification_probabilities_from_frame(
+                                component_frame, labels or []
+                            ),
                             positive_probabilities=predictions.get(
                                 f"positive_probability_{component}"
                             ),
@@ -868,12 +895,15 @@ class EnsembleToolkit(Toolkit):
                 )
             metrics_rows.append(
                 {
-                    "model": "ensemble_majority_vote",
+                    "model": ensemble_name,
                     **compute_classification_metrics(
                         source[target_column],
                         predictions["ensemble_prediction_class"],
                         class_labels=labels,
                         positive_probabilities=predictions.get("positive_probability"),
+                        class_probabilities=classification_probabilities_from_frame(
+                            predictions, labels or []
+                        ),
                     ),
                 }
             )
@@ -887,10 +917,8 @@ class EnsembleToolkit(Toolkit):
                 )
             metrics_rows.append(
                 {
-                    "model": "ensemble_median",
-                    **compute_regression_metrics(
-                        source[target_column], predictions["ensemble_prediction_median"]
-                    ),
+                    "model": ensemble_name,
+                    **compute_regression_metrics(source[target_column], predictions["prediction"]),
                 }
             )
         metrics_df = pd.DataFrame(metrics_rows)
@@ -914,11 +942,9 @@ class EnsembleToolkit(Toolkit):
                 {
                     "y_true": pd.to_numeric(source[target_column], errors="coerce"),
                     "ensemble_prediction": pd.to_numeric(
-                        predictions["ensemble_prediction_median"], errors="coerce"
+                        predictions["prediction"], errors="coerce"
                     ),
-                    "ensemble_residual": pd.to_numeric(
-                        predictions["ensemble_prediction_median"], errors="coerce"
-                    )
+                    "ensemble_residual": pd.to_numeric(predictions["prediction"], errors="coerce")
                     - pd.to_numeric(source[target_column], errors="coerce"),
                     "ensemble_disagreement_std": pd.to_numeric(
                         predictions["ensemble_prediction_std"], errors="coerce"

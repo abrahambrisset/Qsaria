@@ -9,6 +9,7 @@ and worker telemetry can never be supplied by an agent.
 
 from __future__ import annotations
 
+from math import isfinite
 from typing import Annotated, Any, Dict, List, Literal, Optional, Union
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -17,8 +18,10 @@ TRAINING_CONTRACT_VERSION = "2.0"
 SEED_MIN = 1
 SEED_MAX = 2_147_483_647
 DEFAULT_NESTED_SEARCH_TRIALS = 5
+DEFAULT_SKLEARN_SEARCH_TRIALS = 5
 
 TaskType = Literal["regression", "classification", "multiclass_classification"]
+SklearnEstimatorName = Literal["random_forest", "svm", "ridge", "dummy"]
 ProtocolMetric = Literal["rmse", "mae", "r2", "balanced_accuracy", "f1_macro"]
 RepresentationName = Literal[
     "rdkit_all",
@@ -275,8 +278,34 @@ class ChempropTuningSpace(StrictContract):
     dropout: Optional[FloatSearchRange] = None
 
 
+class SklearnTuningSpace(StrictContract):
+    backend: Literal["sklearn"] = "sklearn"
+    n_estimators: Optional[IntSearchRange] = None
+    max_depth: Optional[IntSearchRange] = None
+    min_samples_leaf: Optional[IntSearchRange] = None
+    C: Optional[FloatSearchRange] = None
+    gamma: Optional[FloatSearchRange] = None
+    epsilon: Optional[FloatSearchRange] = None
+    alpha: Optional[FloatSearchRange] = None
+
+    @model_validator(mode="after")
+    def _legal_estimator_ranges(self) -> "SklearnTuningSpace":
+        for name in ("C", "gamma", "alpha", "epsilon"):
+            interval = getattr(self, name)
+            if interval is not None and not (isfinite(interval.low) and isfinite(interval.high)):
+                raise ValueError(f"{name} requires finite range boundaries.")
+        for name in ("n_estimators", "max_depth", "min_samples_leaf", "C", "gamma", "alpha"):
+            interval = getattr(self, name)
+            if interval is not None and interval.low <= 0:
+                raise ValueError(f"{name} requires a positive search range.")
+        if self.epsilon is not None and self.epsilon.low < 0:
+            raise ValueError("epsilon requires a nonnegative search range.")
+        return self
+
+
 TuningSpace = Annotated[
-    Union[LightGBMTuningSpace, ChempropTuningSpace], Field(discriminator="backend")
+    Union[LightGBMTuningSpace, ChempropTuningSpace, SklearnTuningSpace],
+    Field(discriminator="backend"),
 ]
 
 
@@ -305,7 +334,9 @@ def validate_tuning_objective_compatibility(
 ) -> None:
     """Validate one canonical tuning objective before scientific execution."""
 
-    if backend_name == "lightgbm":
+    if backend_name in {"lightgbm", "sklearn"}:
+        if backend_name == "sklearn" and subset != "all":
+            raise ValueError("scikit-learn tuning requires objective.subset='all'.")
         metric_directions = (
             _LIGHTGBM_REGRESSION_TUNING_DIRECTIONS
             if task_type == "regression"
@@ -313,8 +344,9 @@ def validate_tuning_objective_compatibility(
         )
         expected_direction = metric_directions.get(metric)
         if expected_direction is None:
+            display = "LightGBM" if backend_name == "lightgbm" else "scikit-learn"
             raise ValueError(
-                f"Metric `{metric}` is not compatible with LightGBM {task_type} tuning."
+                f"Metric `{metric}` is not compatible with {display} {task_type} tuning."
             )
         if direction != expected_direction:
             raise ValueError(f"Metric `{metric}` must use direction `{expected_direction}`.")
@@ -427,7 +459,7 @@ class ComputeConfig(StrictContract):
 
 
 class DisabledApplicabilityDomain(StrictContract):
-    """Nested CV scores all held-out rows without a separately fitted domain analysis."""
+    """Score all held-out rows without a separately fitted domain analysis."""
 
     enabled: Literal[False]
 
@@ -448,6 +480,69 @@ class LightGBMConfig(StrictContract):
     early_stopping_rounds: int = Field(default=0, ge=0)
     device: Literal["auto", "cpu", "gpu"] = "auto"
     gpu_fallback_to_cpu: bool = True
+
+
+def sklearn_tuning_parameters(
+    estimator: SklearnEstimatorName, task_type: TaskType, kernel: str | None = None
+) -> tuple[str, ...]:
+    """The numeric search dimensions that affect this estimator and task."""
+    if estimator == "random_forest":
+        return ("n_estimators", "max_depth", "min_samples_leaf")
+    if estimator == "svm":
+        params = ("C",) if kernel == "linear" else ("C", "gamma")
+        return (*params, "epsilon") if task_type == "regression" else params
+    if estimator == "ridge":
+        return ("alpha",) if task_type == "regression" else ("C",)
+    return ()
+
+
+class SklearnConfig(StrictContract):
+    """Named estimator and overrides. Unset values use the estimator's own defaults."""
+
+    name: Literal["sklearn"] = "sklearn"
+    estimator: SklearnEstimatorName = "random_forest"
+    n_estimators: Optional[int] = Field(default=None, ge=1)
+    max_depth: Optional[int] = Field(default=None, ge=1)
+    min_samples_leaf: Optional[int] = Field(default=None, ge=1)
+    max_features: Union[
+        Annotated[int, Field(ge=1)],
+        Annotated[float, Field(gt=0.0, le=1.0)],
+        Literal["sqrt", "log2"],
+        None,
+    ] = None
+    kernel: Optional[Literal["linear", "rbf", "poly", "sigmoid"]] = None
+    C: Optional[float] = Field(default=None, gt=0, allow_inf_nan=False)
+    gamma: Union[
+        Annotated[float, Field(gt=0.0, allow_inf_nan=False)], Literal["auto", "scale"], None
+    ] = None
+    epsilon: Optional[float] = Field(default=None, ge=0, allow_inf_nan=False)
+    alpha: Optional[float] = Field(default=None, gt=0, allow_inf_nan=False)
+    class_weight: Optional[Literal["balanced"]] = None
+    max_iter: Union[Annotated[int, Field(ge=1)], Literal[-1], None] = None
+
+    def validate_for_task(self, task_type: TaskType) -> None:
+        """Reject ignored knobs, including task-specific SVC/SVR and ridge options."""
+        tunable = sklearn_tuning_parameters(self.estimator, task_type, self.kernel)
+        allowed = {"name", "estimator", *tunable}
+        if self.estimator == "random_forest":
+            allowed.add("max_features")
+        if self.estimator == "svm":
+            allowed.update(("kernel", "max_iter"))
+        if self.estimator == "ridge" and task_type != "regression":
+            allowed.add("max_iter")
+            if self.max_iter == -1:
+                raise ValueError("Logistic regression requires a positive max_iter.")
+        if self.estimator != "dummy" and task_type != "regression":
+            allowed.add("class_weight")
+        ignored = sorted(
+            name
+            for name in SklearnConfig.model_fields
+            if name not in allowed and getattr(self, name) is not None
+        )
+        if ignored:
+            raise ValueError(
+                f"Unsupported {self.estimator} options for {task_type}: {', '.join(ignored)}."
+            )
 
 
 class ChempropConfig(StrictContract):
@@ -496,7 +591,7 @@ class TabICLConfig(StrictContract):
 
 
 BackendConfig = Annotated[
-    Union[LightGBMConfig, ChempropConfig, TabICLConfig], Field(discriminator="name")
+    Union[LightGBMConfig, ChempropConfig, TabICLConfig, SklearnConfig], Field(discriminator="name")
 ]
 
 
@@ -528,7 +623,7 @@ class TrainingRequestBase(StrictContract):
 
     @model_validator(mode="before")
     @classmethod
-    def _nested_evaluation_defaults(cls, raw):
+    def _evaluation_defaults(cls, raw):
         if not isinstance(raw, dict):
             return raw
         validation = raw.get("validation")
@@ -537,13 +632,34 @@ class TrainingRequestBase(StrictContract):
             if isinstance(validation, dict)
             else getattr(validation, "kind", None)
         )
-        if kind != "nested_cv":
+        backend = raw.get("backend")
+        if isinstance(backend, SklearnConfig):
+            backend = backend.model_dump(exclude_none=True)
+        sklearn = isinstance(backend, dict) and backend.get("name") == "sklearn"
+        if kind != "nested_cv" and not sklearn:
             return raw
-        tuning = raw.get("tuning", {})
+        split_sizes = (
+            validation.get("split_sizes", [])
+            if isinstance(validation, dict)
+            else getattr(validation, "split_sizes", [])
+        )
+        fixed = sklearn and (
+            backend.get("estimator") == "dummy"
+            or kind == "full_train"
+            or (isinstance(split_sizes, list) and len(split_sizes) == 2)
+        )
+        tuning = raw.get("tuning", {"enabled": False} if fixed else {})
         if isinstance(tuning, TuningConfig):
             tuning = tuning.model_dump(exclude_unset=True)
         if isinstance(tuning, dict) and tuning.get("enabled", True):
-            tuning = {"n_trials": DEFAULT_NESTED_SEARCH_TRIALS, **tuning}
+            trials = (
+                DEFAULT_NESTED_SEARCH_TRIALS
+                if kind == "nested_cv"
+                else DEFAULT_SKLEARN_SEARCH_TRIALS
+            )
+            tuning = {"n_trials": trials, **tuning}
+            if sklearn and isinstance(tuning.get("objective"), dict):
+                tuning["objective"] = {"subset": "all", **tuning["objective"]}
         return {
             "outlier_analysis": {"enabled": False},
             "applicability_domain": {"enabled": False},
@@ -584,36 +700,59 @@ class QsariaTrainingRequest(TrainingRequestBase):
     @model_validator(mode="after")
     def _backend_compatibility(self) -> "QsariaTrainingRequest":
         backend_name = self.backend.name
-        if isinstance(self.validation, NestedCVValidation):
-            if backend_name != "lightgbm":
-                raise ValueError("Nested CV currently supports LightGBM only.")
+        sklearn_parameters = set()
+        if isinstance(self.backend, SklearnConfig):
+            self.backend.validate_for_task(self.task_type)
+            sklearn_parameters.update(
+                sklearn_tuning_parameters(
+                    self.backend.estimator, self.task_type, self.backend.kernel
+                )
+            )
+            if len(self.target_columns) != 1:
+                raise ValueError("scikit-learn training requires one target column.")
+            if isinstance(self.validation, CrossValidation):
+                raise ValueError(
+                    "scikit-learn supports nested_cv for fold-based evaluation, or "
+                    "standard_qsar, holdout, repeated_holdout and full_train."
+                )
+            if self.tuning.enabled and self.backend.estimator == "dummy":
+                raise ValueError("The fixed dummy baseline requires tuning.enabled=false.")
+        nested = isinstance(self.validation, NestedCVValidation)
+        if nested:
+            if backend_name not in {"lightgbm", "sklearn"}:
+                raise ValueError("Nested CV currently supports LightGBM and scikit-learn.")
             if len(self.target_columns) != 1:
                 raise ValueError("Nested CV requires one target column.")
             if self.tuning.objective is not None and self.tuning.objective.subset != "all":
                 raise ValueError(
                     "Nested CV tuning requires objective.subset='all' for each inner validation fold."
                 )
-            if self.backend.early_stopping_rounds:
+            if isinstance(self.backend, LightGBMConfig) and self.backend.early_stopping_rounds:
                 raise ValueError("Nested CV requires early_stopping_rounds=0 for the outer refit.")
+        if nested or backend_name == "sklearn":
+            name = "Nested CV" if nested else "scikit-learn"
             if self.outlier_analysis != OutlierAnalysisConfig(enabled=False):
                 raise ValueError(
-                    "Nested CV requires outlier_analysis.enabled=false and does not remove rows."
+                    f"{name} requires outlier_analysis.enabled=false and retains all rows."
                 )
             if not isinstance(self.applicability_domain, DisabledApplicabilityDomain):
                 raise ValueError(
-                    "Nested CV requires applicability_domain.enabled=false and scores all rows."
+                    f"{name} requires applicability_domain.enabled=false and scores all rows."
                 )
             if self.activity_cliffs != ActivityCliffConfig():
                 raise ValueError(
-                    "Nested CV does not support activity-cliff analysis or feedback settings."
+                    f"{name} does not support activity-cliff analysis or feedback settings."
                 )
         elif isinstance(self.applicability_domain, DisabledApplicabilityDomain):
             raise ValueError(
-                "Disabling the applicability-domain stage is supported only for nested CV."
+                f"Disabling the applicability-domain stage for {backend_name} is supported only for nested CV."
             )
         if backend_name == "chemprop" and self.representation.kind != "molecular_graph":
             raise ValueError("Chemprop requires representation.kind='molecular_graph'.")
-        if backend_name in {"lightgbm", "tabicl"} and self.representation.kind == "molecular_graph":
+        if (
+            backend_name in {"lightgbm", "tabicl", "sklearn"}
+            and self.representation.kind == "molecular_graph"
+        ):
             raise ValueError(f"{backend_name} requires a generated or precomputed representation.")
         if (
             backend_name != "lightgbm"
@@ -623,6 +762,7 @@ class QsariaTrainingRequest(TrainingRequestBase):
             raise ValueError("Categorical precomputed features are supported by LightGBM only.")
 
         allowed_tuning_parameters = {
+            "sklearn": sklearn_parameters,
             "lightgbm": {"n_estimators", "learning_rate", "max_depth", "num_leaves"},
             "chemprop": {
                 "depth",
@@ -656,6 +796,16 @@ class QsariaTrainingRequest(TrainingRequestBase):
                 for name, value in self.tuning.search_space.model_dump().items()
                 if name != "backend" and value is not None
             }
+            if backend_name == "sklearn":
+                if supplied - allowed_tuning_parameters:
+                    raise ValueError(
+                        "The customized search space must match the scikit-learn estimator and task."
+                    )
+                fixed = self.backend.model_dump(exclude_none=True)
+                if supplied.intersection(fixed):
+                    raise ValueError(
+                        "A scikit-learn search range cannot override a fixed backend parameter."
+                    )
             if self.tuning.parameters is not None and not supplied.issubset(
                 set(self.tuning.parameters)
             ):
@@ -663,6 +813,7 @@ class QsariaTrainingRequest(TrainingRequestBase):
                     "Every customized search-space field must also appear in tuning.parameters."
                 )
         compatible_engines = {
+            "sklearn": {None, "optuna_tpe"},
             "lightgbm": {None, "optuna_tpe", "optuna_tpe_multivariate"},
             "chemprop": {None, "chemprop_hpopt_hyperopt"},
             "tabicl": {None},
@@ -767,8 +918,13 @@ class QsariaBenchmarkRequest(StrictContract):
     )
     unit: Optional[str] = Field(default=None, min_length=1, max_length=100)
     absolute_error_tolerance: Optional[float] = Field(default=None, ge=0, allow_inf_nan=False)
-    backends: List[Literal["chemprop", "lightgbm", "tabicl"]] = Field(
+    backends: List[Literal["chemprop", "lightgbm", "tabicl", "sklearn"]] = Field(
         default_factory=lambda: ["chemprop", "lightgbm", "tabicl"]
+    )
+    sklearn_estimators: List[SklearnEstimatorName] = Field(
+        default_factory=lambda: ["random_forest", "svm"],
+        min_length=1,
+        description="Estimator candidates used when sklearn is included in backends.",
     )
     include_candidate_variants: bool = True
     tabicl_candidate_variants: List[RepresentationName] = Field(default_factory=list)
@@ -779,6 +935,20 @@ class QsariaBenchmarkRequest(StrictContract):
 
     @model_validator(mode="after")
     def _validate_scientific_endpoint(self) -> "QsariaBenchmarkRequest":
+        if "sklearn" in self.backends:
+            if len(self.target_columns) != 1:
+                raise ValueError("scikit-learn benchmarks require one target column.")
+            if isinstance(self.validation, CrossValidation):
+                raise ValueError("Use nested_cv for fold-based scikit-learn benchmarks.")
+            if (
+                isinstance(self.validation, RepeatedHoldoutValidation)
+                and len(self.validation.split_sizes) == 2
+            ):
+                raise ValueError(
+                    "A scikit-learn benchmark requires development validation rows. Use a three-way repeated holdout."
+                )
+        if len(set(self.sklearn_estimators)) != len(self.sklearn_estimators):
+            raise ValueError("scikit-learn benchmark estimators must be unique.")
         if isinstance(self.validation, FullTrainValidation) or (
             isinstance(self.validation, HoldoutValidation) and len(self.validation.split_sizes) == 2
         ):
@@ -854,6 +1024,28 @@ class BackendRunBase(StrictContract):
             },
             exclude_none=True,
         )
+
+
+class SklearnRunRequest(BackendRunBase, SklearnConfig):
+    """Runtime inputs in addition to the public estimator configuration."""
+
+    backend: Literal["sklearn"] = "sklearn"
+    feature_columns: list[str] | None = None
+    split_sizes: list[float] | None = None
+    split_type: str = "random"
+    split_payload: list[dict[str, Any]] | None = None
+    validation_protocol: str = "standard_qsar"
+    random_state: int = 42
+    n_jobs: int = Field(default=1, ge=1)
+    final_refit: bool = False
+    absolute_error_tolerance: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    persist_artifacts: bool = True
+    return_prediction_frames: bool = False
+
+    @model_validator(mode="after")
+    def check_estimator_options(self):
+        self.validate_for_task(self.task_type)
+        return self
 
 
 class LightGBMRunRequest(BackendRunBase):
@@ -997,7 +1189,7 @@ class TabICLRunRequest(BackendRunBase):
 
 
 BackendRunRequest = Annotated[
-    Union[LightGBMRunRequest, ChempropRunRequest, TabICLRunRequest],
+    Union[LightGBMRunRequest, ChempropRunRequest, TabICLRunRequest, SklearnRunRequest],
     Field(discriminator="backend"),
 ]
 
@@ -1012,7 +1204,7 @@ def build_backend_run_request(
     target_columns: List[str],
     reaction_columns: Optional[List[str]] = None,
     resolved_parameters: Optional[Dict[str, Any]] = None,
-) -> Union[LightGBMRunRequest, ChempropRunRequest, TabICLRunRequest]:
+) -> Union[LightGBMRunRequest, ChempropRunRequest, TabICLRunRequest, SklearnRunRequest]:
     """Validate code-generated runtime parameters at the backend boundary."""
     payload = {
         "train_csv": train_csv,
@@ -1023,11 +1215,13 @@ def build_backend_run_request(
         "reaction_columns": list(reaction_columns or []),
         **dict(resolved_parameters or {}),
     }
+    name = str(backend).strip().lower()
     model = {
+        "sklearn": SklearnRunRequest,
         "lightgbm": LightGBMRunRequest,
         "chemprop": ChempropRunRequest,
         "tabicl": TabICLRunRequest,
-    }.get(str(backend).strip().lower())
+    }.get(name)
     if model is None:
         raise ValueError(f"Unsupported backend run request: {backend}")
     return model.model_validate(payload)
@@ -1036,7 +1230,7 @@ def build_backend_run_request(
 class ResolvedTrainingPlan(StrictContract):
     training_contract_version: Literal["2.0"] = "2.0"
     requested_contract: QsariaTrainingRequest
-    backend_name: Literal["chemprop", "lightgbm", "tabicl"]
+    backend_name: Literal["chemprop", "lightgbm", "tabicl", "sklearn"]
     representation_name: str
     feature_columns: List[str] = Field(default_factory=list)
     categorical_feature_columns: List[str] = Field(default_factory=list)

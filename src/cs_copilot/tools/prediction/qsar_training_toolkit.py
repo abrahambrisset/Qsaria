@@ -52,6 +52,7 @@ from .session_state import (
     get_prediction_state,
     latest_curation_artifacts,
 )
+from .sklearn_backend import SklearnBackend
 from .tabicl_toolkit import TabICLToolkit
 from .tabular_representations import (
     AUTOMATIC_TABULAR_REPRESENTATION_NAMES,
@@ -538,6 +539,7 @@ def _compact_training_tool_result(result: Dict[str, Any]) -> Dict[str, Any]:
         "runtime",
         "workflow",
         "backend_name",
+        "estimator",
         "task_type",
         "representation_name",
         "validation_protocol",
@@ -546,6 +548,7 @@ def _compact_training_tool_result(result: Dict[str, Any]) -> Dict[str, Any]:
         "validation_strategy_type",
         "validation_aggregation",
         "nested_cv",
+        "n_fits",
         "evaluation_only",
         "final_refit",
         "training_profile",
@@ -673,6 +676,7 @@ class QSARTrainingToolkit(Toolkit):
         self.chemprop_toolkit = chemprop_toolkit or ChempropToolkit()
         self.lightgbm_toolkit = lightgbm_toolkit or LightGBMToolkit()
         self.tabicl_toolkit = tabicl_toolkit or TabICLToolkit()
+        self.sklearn_backend = SklearnBackend()
         self.molecular_feature_toolkit = molecular_feature_toolkit or MolecularFeatureToolkit()
 
         self.register(self.describe_qsar_training_environment)
@@ -809,9 +813,10 @@ class QSARTrainingToolkit(Toolkit):
             "chemprop": ChempropTrainingRequest,
             "lightgbm": LightGBMTrainingRequest,
             "tabicl": TabICLTrainingRequest,
+            "sklearn": QsariaTrainingRequest,
         }
         if backend_name not in request_types:
-            raise ValueError("backend_name must be one of: chemprop, lightgbm, tabicl.")
+            raise ValueError(f"backend_name must be one of: {', '.join(request_types)}.")
         supported_task_types = {
             "regression",
             "classification",
@@ -823,10 +828,19 @@ class QSARTrainingToolkit(Toolkit):
                 "multiclass_classification."
             )
         request_type = request_types[backend_name]
+        standard_options = (
+            {
+                "backend": {"name": "sklearn", "estimator": "random_forest"},
+                "representation": {"kind": "generated", "name": "rdkit_all"},
+            }
+            if backend_name == "sklearn"
+            else {}
+        )
         request = request_type(
             smiles_column=smiles_column,
             target_columns=target_columns,
             task_type=task_type,
+            **standard_options,
         )
         output_dir, bundle_dir = self._managed_agno_paths(backend_name)
         return self._run_guarded_agno_training(
@@ -889,9 +903,8 @@ class QSARTrainingToolkit(Toolkit):
         return {
             "compute_environment": describe_compute_environment(),
             "backends": {
-                "chemprop": self.chemprop_toolkit.backend.describe_environment(),
-                "lightgbm": self.lightgbm_toolkit.backend.describe_environment(),
-                "tabicl": self.tabicl_toolkit.backend.describe_environment(),
+                name: backend.describe_environment()
+                for name, backend in self.backend_mapping().items()
             },
             "tabular_representations": describe_tabular_representations(),
             "automatic_tabular_representations": list(AUTOMATIC_TABULAR_REPRESENTATION_NAMES),
@@ -922,6 +935,7 @@ class QSARTrainingToolkit(Toolkit):
             self.chemprop_toolkit.backend.backend_name: self.chemprop_toolkit.backend,
             self.lightgbm_toolkit.backend.backend_name: self.lightgbm_toolkit.backend,
             self.tabicl_toolkit.backend.backend_name: self.tabicl_toolkit.backend,
+            self.sklearn_backend.backend_name: self.sklearn_backend,
         }
 
     def prepare_training_dataset(
@@ -1373,8 +1387,9 @@ class QSARTrainingToolkit(Toolkit):
             "feature_preparation": result.get("feature_preparation") or {},
             "outlier_analysis": result.get("outlier_analysis") or {},
         }
+        family = f"sklearn_{result['estimator']}" if backend_name == "sklearn" else backend_name
         model_id = (
-            f"{backend_name}_{result.get('representation_name') or 'model'}_"
+            f"{family}_{result.get('representation_name') or 'model'}_"
             f"{_cache_key({'model_path': model_path, 'validation_protocol': result.get('validation_protocol')})}"
         )
         return {
@@ -1389,7 +1404,12 @@ class QSARTrainingToolkit(Toolkit):
             "training_data_summary": {
                 **{
                     k: result[k]
-                    for k in ("unit", "absolute_error_tolerance", "scorecard_presentation")
+                    for k in (
+                        "unit",
+                        "absolute_error_tolerance",
+                        "scorecard_presentation",
+                        "estimator",
+                    )
                     if k in result
                 },
                 "validation_protocol": result.get("validation_protocol"),
@@ -1425,6 +1445,7 @@ class QSARTrainingToolkit(Toolkit):
             },
             "inference_profile": {
                 "representation_name": result.get("representation_name"),
+                **({"estimator": result["estimator"]} if backend_name == "sklearn" else {}),
                 "task_kind": result.get("task_kind"),
                 "class_labels": result.get("class_labels") or [],
                 "class_count": result.get("class_count"),
@@ -1635,7 +1656,7 @@ class QSARTrainingToolkit(Toolkit):
         activity_cliff_similarity_threshold = request.activity_cliffs.similarity_threshold
         activity_cliff_top_k_neighbors = request.activity_cliffs.top_k_neighbors
         activity_cliff_flag_threshold = request.activity_cliffs.flag_threshold
-        if not nested_cv:
+        if not nested_cv and normalized_backend != "sklearn":
             requested_ad_methods = list(request.applicability_domain.methods)
             requested_similarity_top_k = request.applicability_domain.similarity_top_k_neighbors
             requested_similarity_percentile = (
@@ -1718,7 +1739,7 @@ class QSARTrainingToolkit(Toolkit):
             result["backend_name"] = "chemprop"
             result.setdefault("representation_name", "molecular_graph")
             result["candidate_train_csv"] = train_csv
-        elif normalized_backend in {"lightgbm", "tabicl"}:
+        elif normalized_backend in {"lightgbm", "tabicl", "sklearn"}:
             working_train_csv = train_csv
             resolved_representation = representation_name
             if not normalized_feature_columns:
@@ -1754,9 +1775,9 @@ class QSARTrainingToolkit(Toolkit):
                 }
 
             if nested_cv:
-                from .nested_cv import run_nested_lightgbm_cv
+                from .nested_cv import run_nested_cv
 
-                result = run_nested_lightgbm_cv(
+                result = run_nested_cv(
                     train_csv=working_train_csv,
                     request=request,
                     output_dir=output_dir,
@@ -1770,6 +1791,17 @@ class QSARTrainingToolkit(Toolkit):
                 result["train_csv"] = train_csv
                 result["validation_strategy"] = requested_validation_strategy
                 result["seed_policy"] = {"split_seed": result["nested_cv"]["seed"]}
+                if bundle_path:
+                    result["bundle_file_ref"] = bundle_path
+            elif normalized_backend == "sklearn":
+                from .sklearn_training import run_sklearn_training
+
+                result = run_sklearn_training(
+                    train_csv=working_train_csv,
+                    request=request,
+                    output_dir=output_dir,
+                    feature_columns=normalized_feature_columns,
+                )
                 if bundle_path:
                     result["bundle_file_ref"] = bundle_path
             elif normalized_backend == "lightgbm":
@@ -1824,15 +1856,15 @@ class QSARTrainingToolkit(Toolkit):
                     agent=agent,
                 )
             result["backend_name"] = normalized_backend
+            if normalized_backend == "sklearn":
+                result["estimator"] = request.backend.estimator
             result["representation_name"] = resolved_representation
             result["candidate_train_csv"] = working_train_csv
             result["feature_columns"] = list(normalized_feature_columns or [])
             result["feature_preparation"] = feature_preparation
             result["feature_preparation_durations"] = feature_preparation["durations"]
         else:
-            raise ValueError(
-                "Unsupported backend. Expected one of ['chemprop', 'lightgbm', 'tabicl']."
-            )
+            raise ValueError(f"Unsupported training backend {normalized_backend!r}.")
 
         resolved_plan = ResolvedTrainingPlan(
             requested_contract=request,
@@ -1870,7 +1902,7 @@ class QSARTrainingToolkit(Toolkit):
             "kind": "nested_cv_evaluation" if nested_cv else "single_training",
             "validation": request.validation.model_dump(mode="json"),
         }
-        if nested_cv:
+        if nested_cv or normalized_backend == "sklearn":
             from .validation_budget import training_budget
 
             result["workflow"]["fit_budget"] = training_budget(request)
@@ -1950,7 +1982,7 @@ class QSARTrainingToolkit(Toolkit):
             result=result,
             output_dir=output_dir,
         )
-        if normalized_backend in {"lightgbm", "tabicl"} and isinstance(
+        if normalized_backend in {"lightgbm", "tabicl", "sklearn"} and isinstance(
             result.get("feature_columns"), list
         ):
             full_feature_columns = list(result.pop("feature_columns") or [])

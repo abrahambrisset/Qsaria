@@ -12,10 +12,7 @@ from agno.agent import Agent
 from agno.tools.toolkit import Toolkit
 
 from cs_copilot.storage import S3
-from cs_copilot.tools.chemistry.standardize import (
-    resolve_smiles_column_name,
-    standardize_smiles_column,
-)
+from cs_copilot.tools.chemistry.standardize import standardize_smiles_column
 
 from .applicability_domain import (
     has_modern_applicability_domain,
@@ -28,6 +25,7 @@ from .prediction_rows import (
     merge_fresh_predictions,
     prediction_input,
     prediction_status,
+    prepare_prediction_structures,
 )
 from .qsar_response_compaction import (
     compact_applicability_domain_for_response,
@@ -130,12 +128,7 @@ class PredictionInferenceToolkit(Toolkit):
             with S3.open(input_csv, "r") as fh:
                 source_df = pd.read_csv(fh)
 
-        df = source_df.copy()
-        smiles_found = resolve_smiles_column_name(df, smiles_column)
-        df = standardize_smiles_column(df, smiles_found)
-        if smiles_found != "smiles":
-            df["smiles"] = df[smiles_found]
-            df = df.drop(columns=[smiles_found])
+        df, _ = prepare_prediction_structures(source_df, smiles_column, record, backend)
 
         local_input = (
             Path(materialized_input_path).expanduser()

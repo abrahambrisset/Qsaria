@@ -17,10 +17,6 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 
 from cs_copilot.storage import S3
-from cs_copilot.tools.chemistry.standardize import (
-    resolve_smiles_column_name,
-    standardize_smiles_column,
-)
 
 from .applicability_domain import (
     BOUNDING_BOX_METHOD,
@@ -33,6 +29,7 @@ from .prediction_rows import (
     merge_fresh_predictions,
     prediction_input,
     prediction_status,
+    prepare_prediction_structures,
 )
 from .qsar_reporting import build_external_evaluation_reporting_handoff, render_scorecard
 from .qsar_response_compaction import compact_applicability_domain_for_response
@@ -40,9 +37,11 @@ from .qsar_training_policy import project_now, safe_slug
 from .training_orchestration import (
     classification_metrics_from_prediction_frame,
     compute_regression_metrics,
+    encode_classification_labels,
     is_classification_task,
     is_multiclass_task,
     json_safe_label,
+    normalize_classification_label,
     normalize_task_type,
     resolve_class_labels,
 )
@@ -565,7 +564,29 @@ def evaluate_model_on_external_dataset(
             raise ValueError(
                 "absolute_error_tolerance requires a single regression target and a finite nonnegative tolerance."
             )
-    smiles_found = resolve_smiles_column_name(source_df, smiles_column)
+    trained_classes = {}
+    if is_classification_task(record.task.task_type):
+        for target in resolved_targets:
+            for settings in (record.inference_profile or {}, record.training_data_summary or {}):
+                target_settings = (settings.get("classification_targets") or {}).get(target) or {}
+                labels = target_settings.get("class_labels") or (
+                    settings.get("class_labels") if len(resolved_targets) == 1 else None
+                )
+                if labels:
+                    trained_classes[target] = labels
+                    break
+        if record.backend_name in {"sklearn", "ensemble"}:
+            for target, labels in trained_classes.items():
+                observations = source_df[target].map(normalize_classification_label).dropna()
+                codes, _ = encode_classification_labels(observations, labels)
+                if codes.isna().any():
+                    raise ValueError(
+                        f"Unknown observed class for {target!r} in {int(codes.isna().sum())} "
+                        f"row(s). The trained class vocabulary is {labels!r}."
+                    )
+    input_df, smiles_found = prepare_prediction_structures(
+        source_df, smiles_column, record, backend
+    )
 
     created_at = project_now()
     label_slug = safe_slug(evaluation_label or Path(str(test_csv)).stem or "external_dataset")
@@ -576,11 +597,6 @@ def evaluate_model_on_external_dataset(
         created_at,
     )
 
-    input_df = source_df.copy()
-    input_df = standardize_smiles_column(input_df, smiles_found)
-    if smiles_found != "smiles":
-        input_df["smiles"] = input_df[smiles_found]
-        input_df = input_df.drop(columns=[smiles_found])
     evaluation_input = eval_dir / "evaluation_input.csv"
     prepared = prediction_input(
         input_df, list(dict.fromkeys([*record.task.target_columns, *resolved_targets]))
@@ -630,20 +646,9 @@ def evaluate_model_on_external_dataset(
         pred_col = _prediction_column(enriched, target, single_target=single_target)
         score_col = _score_column(enriched, target, single_target=single_target)
         classification = is_classification_task(task_type)
-        class_labels = None
-        if classification:
-            for settings in (record.inference_profile or {}, record.training_data_summary or {}):
-                target_settings = (settings.get("classification_targets") or {}).get(target) or {}
-                class_labels = target_settings.get("class_labels") or (
-                    settings.get("class_labels") if single_target else None
-                )
-                if class_labels:
-                    break
-
-            if not class_labels:
-                class_labels = resolve_class_labels(
-                    pd.concat([enriched[target], enriched[pred_col]])
-                )
+        class_labels = trained_classes.get(target)
+        if classification and not class_labels:
+            class_labels = resolve_class_labels(pd.concat([enriched[target], enriched[pred_col]]))
 
         score_subset = partial(
             _score_external_target,

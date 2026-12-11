@@ -8,8 +8,10 @@ import pandas as pd
 import pytest
 
 from cs_copilot.tools.prediction.training_orchestration import (
+    build_classification_prediction_frame,
     build_cross_validation_artifacts,
     classification_metrics_from_prediction_frame,
+    classification_probabilities_from_frame,
     compute_classification_metrics,
     compute_regression_metrics,
 )
@@ -215,3 +217,22 @@ def test_oof_requires_explicit_observations_and_unique_rows_per_repeat(tmp_path)
         build_cross_validation_artifacts(
             split_results=[run, run], output_dir=tmp_path, target_column="activity"
         )
+
+
+def test_probability_headers_survive_slug_collisions_and_tabicl_legacy_names():
+    labels = ["A-B", "a b", "other"]
+    probabilities = pd.DataFrame([[0.10, 0.65, 0.25], [0.50, 0.25, 0.25]])
+    frame = build_classification_prediction_frame(
+        predicted_codes=[1, 0],
+        class_labels=labels,
+        target_column="activity",
+        probabilities=probabilities,
+        primary_target=False,
+    )
+    assert "activity_probability_other" in frame
+    legacy = probabilities.set_axis([f"activity_probability_{label}" for label in labels], axis=1)
+    for predictions in (frame, legacy):
+        result = classification_probabilities_from_frame(
+            predictions, labels[::-1], target_column="activity", primary_target=False
+        )
+        np.testing.assert_allclose(result, probabilities.iloc[:, ::-1])

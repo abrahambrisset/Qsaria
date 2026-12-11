@@ -2,12 +2,41 @@
 
 from __future__ import annotations
 
-from typing import Sequence
+from typing import Any, Sequence
 
 import numpy as np
 import pandas as pd
 
+from cs_copilot.tools.chemistry.standardize import (
+    resolve_smiles_column_name,
+    standardize_smiles_column,
+)
+
+from .backend import PredictionModelRecord
+
 ROW_ID = "__qsar_row_id"
+
+
+def prepare_prediction_structures(
+    source: pd.DataFrame, smiles_column: str, record: PredictionModelRecord, backend: Any
+) -> tuple[pd.DataFrame, str | None]:
+    """Normalize supplied structures, or verify a descriptor-only input against the fitted model."""
+    try:
+        name = resolve_smiles_column_name(source, smiles_column)
+    except KeyError as exc:
+        accepts = getattr(backend, "accepts_precomputed_input", None)
+        if accepts is None:
+            raise
+        if accepts(record, source):
+            return source.copy(), None
+        raise ValueError(
+            "Prediction requires a SMILES column or a complete set of trained descriptor columns."
+        ) from exc
+    data = standardize_smiles_column(source.copy(), name)
+    if name != "smiles":
+        data["smiles"] = data[name]
+        data = data.drop(columns=[name])
+    return data, name
 
 
 def _output_name(column: str, targets: Sequence[str]) -> bool:

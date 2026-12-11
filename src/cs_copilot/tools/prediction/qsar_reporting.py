@@ -447,47 +447,28 @@ def _training_metric_rows(result: Mapping[str, Any]) -> List[Dict[str, Any]]:
                     "metrics": selection_metrics,
                 }
             )
+    metrics = result.get("metrics") or {}
     for split_name, source in (
         ("validation", "validation interne"),
         ("test", "test interne"),
+        ("outer_oof", "pooled outer-fold predictions"),
     ):
         summary = ad_splits.get(split_name)
         if isinstance(summary, Mapping):
             rows.extend(_rows_from_ad_split(source=source, summary=summary, target=target))
-    if rows:
-        return rows
-
-    metrics = result.get("metrics") or {}
-    if isinstance(metrics.get("outer_oof"), Mapping):
-        rows.append(
-            {
-                "source": "pooled outer-fold predictions",
-                "target": target,
-                "ad_subset": "all",
-                "n": metrics["outer_oof"].get("n"),
-                "metrics": metrics["outer_oof"],
-            }
-        )
-    if isinstance(metrics.get("validation"), Mapping):
-        rows.append(
-            {
-                "source": "validation interne",
-                "target": target,
-                "ad_subset": "all",
-                "n": metrics["validation"].get("n"),
-                "metrics": metrics["validation"],
-            }
-        )
-    if isinstance(metrics.get("test"), Mapping):
-        rows.append(
-            {
-                "source": "test interne",
-                "target": target,
-                "ad_subset": "all",
-                "n": metrics["test"].get("n"),
-                "metrics": metrics["test"],
-            }
-        )
+        elif split_name == "validation" and rows:
+            # The selection score already describes these validation predictions.
+            continue
+        elif isinstance(metrics.get(split_name), Mapping) and metrics[split_name]:
+            rows.append(
+                {
+                    "source": source,
+                    "target": target,
+                    "ad_subset": "all",
+                    "n": metrics[split_name].get("n"),
+                    "metrics": metrics[split_name],
+                }
+            )
     return rows
 
 
@@ -1389,6 +1370,7 @@ def _training_report_facts(result: Mapping[str, Any], *, metrics_status: str) ->
             },
             "training_protocol": {
                 "backend": result.get("backend_name"),
+                **({"estimator": result["estimator"]} if result.get("estimator") else {}),
                 "task_type": result.get("task_type"),
                 "representation": result.get("representation_name"),
                 "validation_protocol": protocol,
@@ -1463,6 +1445,8 @@ def build_training_reporting_handoff(result: Mapping[str, Any]) -> Dict[str, Any
         f"- Cibles: `{', '.join(map(str, result.get('target_columns') or [])) or 'non specifie'}`",
         f"- Strategie: `{protocol or 'non specifie'}`",
     ]
+    if result.get("estimator"):
+        protocol_lines.append(f"- Estimateur: `{result['estimator']}`")
     if any(
         result.get(key) is not None
         for key in ("effective_train_count", "validation_count", "test_count")
@@ -1487,7 +1471,7 @@ def build_training_reporting_handoff(result: Mapping[str, Any]) -> Dict[str, Any
                 "A deployment model requires a separate full-data fit.",
             ]
         )
-    elif tuning and isinstance(tuning, Mapping):
+    elif isinstance(tuning, Mapping) and tuning and tuning.get("status") != "disabled":
         objective = tuning.get("objective") or {}
         protocol_lines.extend(
             [
@@ -1500,7 +1484,10 @@ def build_training_reporting_handoff(result: Mapping[str, Any]) -> Dict[str, Any
             ]
         )
         selection_protocol = tuning.get("selection_protocol") or {}
-        if selection_protocol.get("applicability_domain_used_for_selection") is False:
+        if (
+            result.get("backend_name") == "chemprop"
+            and selection_protocol.get("applicability_domain_used_for_selection") is False
+        ):
             protocol_lines.append(
                 "- Note Chemprop: la sélection utilise `val_loss` globale native; l'AD n'influence pas le classement."
             )
@@ -1547,11 +1534,13 @@ def build_training_reporting_handoff(result: Mapping[str, Any]) -> Dict[str, Any
                 **variant_table,
             }
     report_facts = _training_report_facts(result, metrics_status=str(metrics_status or ""))
+    fit_budget = _mapping(result.get("workflow")).get("fit_budget")
+    if fit_budget:
+        report_facts["training_protocol"]["fit_budget"] = _json_safe(fit_budget)
+    if result.get("n_fits") is not None:
+        report_facts["training_protocol"]["n_fits"] = result["n_fits"]
     if nested:
         report_facts["validation_studies"]["nested_cv"] = _json_safe(nested)
-        report_facts["training_protocol"]["fit_budget"] = _json_safe(
-            _mapping(result.get("workflow")).get("fit_budget")
-        )
         for key in ("fold_manifest_path", "outer_fold_metrics_path", "outer_oof_predictions_path"):
             if nested.get(key):
                 report_facts["artifacts"][key] = nested[key]

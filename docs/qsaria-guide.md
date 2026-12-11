@@ -17,7 +17,7 @@ chemoinformatique et les workflows QSAR.
 Le sous-systeme QSAR est isole du reste de l'application. Il gere:
 
 - curation de datasets QSAR;
-- entrainement de modeles Chemprop, LightGBM et TabICL;
+- entrainement de modeles scikit-learn, Chemprop, LightGBM et TabICL;
 - benchmark explicite;
 - registre et catalogue de modeles;
 - inference avec modeles persistants;
@@ -314,7 +314,7 @@ Les outputs typiques d'un entrainement QSAR:
 
 - dataset cure;
 - rapport de curation JSON;
-- fichiers de features tabulaires si LightGBM ou TabICL;
+- fichiers de features tabulaires pour scikit-learn, LightGBM ou TabICL;
 - summary JSON d'entrainement;
 - predictions de test;
 - plots;
@@ -542,6 +542,14 @@ Prompts:
 - force CPU par defaut dans ce projet pour eviter le temps perdu sur GPU
   LightGBM quand OpenCL n'est pas disponible.
 
+### Scikit-learn
+
+Avec `train_qsar_model`, choisir `backend.name="sklearn"` et un estimateur
+parmi `random_forest`, `svm`, `ridge` et `dummy`. Pour la classification,
+`ridge` utilise une régression logistique à pénalité L2. Le
+[guide du protocole](modeling-protocol.md#train-and-compare-scikit-learn-models)
+donne des exemples de requêtes et de budgets.
+
 ### TabICL
 
 - entree: dataset tabulaire;
@@ -553,7 +561,7 @@ Prompts:
 
 - backend de prediction seulement;
 - combine des modeles catalogues;
-- fournit une incertitude simple via desaccord entre composants.
+- agrège les prédictions par moyenne ou médiane en régression, par vote majoritaire ou par moyenne des probabilités en classification.
 
 ## 10. Gouvernance des modeles
 
@@ -588,7 +596,7 @@ Regle pratique:
 - `cross_validation` distribue les observations de développement entre des
   plis aléatoires. Le protocole peut réserver un jeu de test indépendant et
   réentraîner le modèle sur les données de développement.
-- `nested_cv` évalue LightGBM sur une cible, avec des plis aléatoires ou par
+- `nested_cv` évalue LightGBM ou scikit-learn sur une cible, avec des plis aléatoires ou par
   squelette. La recherche d’hyperparamètres se déroule dans les plis internes.
   L’entraînement direct et le benchmark utilisent par défaut cinq plis externes,
   trois plis internes et cinq essais par pli externe. Il faut ainsi 80

@@ -1,4 +1,4 @@
-"""Nested evaluation of a LightGBM training procedure on a prepared molecular table."""
+"""Nested evaluation of a tabular QSAR training procedure on a prepared molecular table."""
 
 from __future__ import annotations
 
@@ -18,10 +18,17 @@ import pandas as pd
 from cs_copilot.storage import S3
 
 from .backend import PredictionModelRecord, PredictionTaskSpec
-from .hyperparameter_tuning import LightGBMOptunaAdapter, normalize_tuning_config
+from .hyperparameter_tuning import OptunaTuningAdapter, TuningConfig, normalize_tuning_config
 from .lightgbm_backend import LightGBMBackend
 from .prediction_rows import ROW_ID, align_rows
-from .qsar_contracts import LightGBMRunRequest, NestedCVValidation, QsariaTrainingRequest
+from .qsar_contracts import (
+    TUNING_METRIC_DIRECTIONS,
+    LightGBMRunRequest,
+    NestedCVValidation,
+    QsariaTrainingRequest,
+    SklearnRunRequest,
+    sklearn_tuning_parameters,
+)
 from .qsar_splitters import build_nested_cv_split_payloads
 from .training_orchestration import (
     classification_metrics_from_prediction_frame,
@@ -30,7 +37,7 @@ from .training_orchestration import (
     resolve_class_labels,
 )
 
-_TUNABLE = {"n_estimators", "max_depth", "learning_rate", "num_leaves"}
+_LIGHTGBM_TUNABLE = {"n_estimators", "max_depth", "learning_rate", "num_leaves"}
 
 
 def _score(frame: pd.DataFrame, request: QsariaTrainingRequest, labels: list | None) -> dict:
@@ -66,6 +73,7 @@ def _fit_predict(
     categorical: list[str],
     target: str,
     task: PredictionTaskSpec,
+    backend_name: str,
     params: dict,
     seed: int,
     scratch: Path,
@@ -79,27 +87,33 @@ def _fit_predict(
         data.iloc[train][[*features, target]].to_csv(training_csv, index=False)
         predict_input = data.iloc[evaluate][[ROW_ID, *features]].reset_index(drop=True)
         predict_input.to_csv(input_csv, index=False)
-        native = LightGBMBackend()
-        result = native.train_model(
-            LightGBMRunRequest(
-                train_csv=str(training_csv),
-                output_dir=str(folder / "model"),
-                task_type=task.task_type,
-                smiles_columns=task.smiles_columns,
-                target_columns=[target],
-                feature_columns=features,
-                categorical_feature_columns=categorical,
-                random_state=seed,
-                final_refit=True,
-                deterministic=True,
-                n_jobs=1,
-                **params,
+        run_fields = {
+            "train_csv": str(training_csv),
+            "output_dir": str(folder / "model"),
+            "task_type": task.task_type,
+            "smiles_columns": task.smiles_columns,
+            "target_columns": [target],
+            "feature_columns": features,
+            "random_state": seed,
+            "final_refit": True,
+            "n_jobs": 1,
+            **params,
+        }
+        if backend_name == "sklearn":
+            from .sklearn_backend import SklearnBackend
+
+            native = SklearnBackend()
+            run = SklearnRunRequest(**run_fields)
+        else:
+            native = LightGBMBackend()
+            run = LightGBMRunRequest(
+                **run_fields, categorical_feature_columns=categorical, deterministic=True
             )
-        )
+        result = native.train_model(run)
         labels = result["class_labels"] if is_classification_task(task.task_type) else None
         record = PredictionModelRecord(
             model_id="nested_fold",
-            backend_name="lightgbm",
+            backend_name=backend_name,
             model_path=result["model_path"],
             task=task,
         )
@@ -115,21 +129,22 @@ def _fit_predict(
         return scored, labels
 
 
-def _tuning_policy(request: QsariaTrainingRequest, seed: int):
+def resolve_tabular_tuning(
+    request: QsariaTrainingRequest, seed: int
+) -> tuple[dict[str, str], dict[str, Any], TuningConfig | None]:
+    """Resolve the objective, fixed choices and trial space for one tabular estimator."""
     metric = "balanced_accuracy" if is_classification_task(request.task_type) else "rmse"
     if request.scorecard_presentation:
         metric = request.scorecard_presentation.metric
     objective = {
         "metric": metric,
-        "direction": "minimize" if metric in {"mae", "rmse", "mse"} else "maximize",
+        "direction": TUNING_METRIC_DIRECTIONS[metric],
         "subset": "all",
     }
     if request.tuning.objective is not None:
         objective = request.tuning.objective.model_dump()
     if objective["subset"] != "all":
-        raise ValueError(
-            "Nested CV evaluates the inner selection objective on all validation rows."
-        )
+        raise ValueError("The selection objective must be evaluated on all validation rows.")
     raw = request.tuning.model_dump(exclude_none=True)
     if raw.get("search_space"):
         raw["search_space"].pop("backend", None)
@@ -137,10 +152,17 @@ def _tuning_policy(request: QsariaTrainingRequest, seed: int):
         objective=objective, seed=request.tuning.seed if request.tuning.seed is not None else seed
     )
     explicit = request.backend.model_dump(exclude_unset=True, exclude_none=True)
-    fixed = {k: v for k, v in explicit.items() if k in _TUNABLE}
+    if request.backend.name == "sklearn":
+        tunable = sklearn_tuning_parameters(
+            request.backend.estimator, request.task_type, request.backend.kernel
+        )
+        raw.setdefault("parameters", list(tunable))
+    else:
+        tunable = _LIGHTGBM_TUNABLE
+    fixed = {k: v for k, v in explicit.items() if k in tunable}
     config = normalize_tuning_config(
         raw,
-        backend_name="lightgbm",
+        backend_name=request.backend.name,
         task_type=request.task_type,
         eligible=True,
         fixed_parameters=fixed,
@@ -148,7 +170,7 @@ def _tuning_policy(request: QsariaTrainingRequest, seed: int):
     return objective, fixed, config
 
 
-def run_nested_lightgbm_cv(
+def run_nested_cv(
     *,
     train_csv: str,
     request: QsariaTrainingRequest,
@@ -157,21 +179,29 @@ def run_nested_lightgbm_cv(
 ) -> dict[str, Any]:
     """Evaluate inner-fold selection and train-only preprocessing on each untouched outer fold."""
     validation = request.validation
-    if not isinstance(validation, NestedCVValidation) or request.backend.name != "lightgbm":
-        raise ValueError("Nested CV requires a nested_cv validation request for LightGBM.")
+    backend_name = request.backend.name
+    if not isinstance(validation, NestedCVValidation) or backend_name not in {
+        "lightgbm",
+        "sklearn",
+    }:
+        raise ValueError("Nested CV requires a LightGBM or scikit-learn nested_cv request.")
     if len(request.target_columns) != 1:
-        raise ValueError("Nested LightGBM CV supports one target column.")
-    if request.backend.early_stopping_rounds:
+        raise ValueError("Nested CV supports one target column.")
+    if backend_name == "lightgbm" and request.backend.early_stopping_rounds:
         raise ValueError(
             "Nested CV fits the declared n_estimators; early_stopping_rounds must be zero."
         )
     if request.activity_cliffs.feedback:
         raise ValueError("Nested CV does not support activity-cliff feedback.")
     seed = validation.seed if validation.seed is not None else 42
-    objective, fixed, config = _tuning_policy(request, seed)
-    params = request.backend.model_dump(exclude_none=True, exclude={"name", "device"})
-    if request.backend.device != "auto":
-        params["device_type"] = request.backend.device
+    objective, fixed, config = resolve_tabular_tuning(request, seed)
+    if backend_name == "sklearn":
+        params = request.backend.model_dump(exclude_none=True, exclude_unset=True, exclude={"name"})
+        params["estimator"] = request.backend.estimator
+    else:
+        params = request.backend.model_dump(exclude_none=True, exclude={"name", "device"})
+        if request.backend.device != "auto":
+            params["device_type"] = request.backend.device
     target = request.target_columns[0]
     generated = request.representation.kind == "generated"
     smiles_column = "smiles" if generated else request.smiles_column
@@ -218,10 +248,13 @@ def run_nested_lightgbm_cv(
     task = PredictionTaskSpec(
         task_type=request.task_type, smiles_columns=[smiles_column], target_columns=[target]
     )
-    for partition in partitions:
-        for fit in [partition, *partition["inner_folds"]]:
-            if len(fit["train"]) < 10:
-                raise ValueError("LightGBM requires at least 10 training rows in every nested fit.")
+    if backend_name == "lightgbm":
+        for partition in partitions:
+            for fit in [partition, *partition["inner_folds"]]:
+                if len(fit["train"]) < 10:
+                    raise ValueError(
+                        "LightGBM requires at least 10 training rows in every nested fit."
+                    )
     folder = Path(output_dir).expanduser().resolve()
     folder.mkdir(parents=True, exist_ok=True)
     outer_predictions, outer_metrics, fold_records = [], [], []
@@ -240,6 +273,7 @@ def run_nested_lightgbm_cv(
                 categorical=categorical,
                 target=target,
                 task=task,
+                backend_name=backend_name,
                 params={**params, **selected},
                 seed=seed,
                 scratch=scratch,
@@ -268,7 +302,7 @@ def run_nested_lightgbm_cv(
                 }
 
             if config is not None and config.parameters:
-                study = LightGBMOptunaAdapter().run(
+                study = OptunaTuningAdapter(backend_name).run(
                     config=config, fixed_parameters=fixed, evaluate=evaluate_candidate
                 )
                 if not study.best_trial or study.failed_trials:
@@ -314,6 +348,7 @@ def run_nested_lightgbm_cv(
         )
         pooled = _score(oof, request, pooled_labels)
         details = {
+            "backend_name": backend_name,
             "split_family": validation.split_family,
             "seed": seed,
             "n_outer_folds": validation.n_outer_folds,
@@ -328,6 +363,8 @@ def run_nested_lightgbm_cv(
             "final_all_data_refit": False,
             "outer_oof_metrics": pooled,
         }
+        if backend_name == "sklearn":
+            details["estimator"] = request.backend.estimator
         manifest = {
             **details,
             "folds": fold_records,
@@ -341,12 +378,14 @@ def run_nested_lightgbm_cv(
             "model_seed": seed,
             "n_jobs": 1,
             "package_versions": {
-                name: version(name) for name in ("lightgbm", "scikit-learn", "pandas", "rdkit")
+                name: version(name) for name in ("scikit-learn", "pandas", "rdkit")
             },
             "tuning_engine": config.engine if config and config.parameters else "fixed",
             "tuning_seed": config.seed if config else None,
             "tuning": config.as_dict() if config else {"enabled": False},
         }
+        if backend_name == "lightgbm":
+            manifest["package_versions"]["lightgbm"] = version("lightgbm")
         if config and config.parameters:
             manifest["package_versions"]["optuna"] = version("optuna")
         artifacts = scratch / "completed"
@@ -375,10 +414,25 @@ def run_nested_lightgbm_cv(
     return {
         "status": "success",
         "evaluation_only": True,
-        "backend_name": "lightgbm",
+        "backend_name": backend_name,
         "validation_strategy_type": "nested_cv",
         "task_type": request.task_type,
         "target_columns": [target],
         "metrics": {"outer_oof": pooled},
         "nested_cv": details,
     }
+
+
+def run_nested_lightgbm_cv(
+    *,
+    train_csv: str,
+    request: QsariaTrainingRequest,
+    output_dir: str,
+    feature_columns: Sequence[str],
+) -> dict[str, Any]:
+    """Run nested validation for callers using the original LightGBM-specific entry point."""
+    if request.backend.name != "lightgbm":
+        raise ValueError("run_nested_lightgbm_cv requires a LightGBM training request.")
+    return run_nested_cv(
+        train_csv=train_csv, request=request, output_dir=output_dir, feature_columns=feature_columns
+    )

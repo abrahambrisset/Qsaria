@@ -7,6 +7,7 @@ from typing import Any
 from .modeling_protocol import ProtocolSnapshot, render_protocol, replay_protocol, resolve_protocol
 from .qsar_contracts import (
     DEFAULT_NESTED_SEARCH_TRIALS,
+    DEFAULT_SKLEARN_SEARCH_TRIALS,
     QsariaBenchmarkRequest,
     QsariaTrainingRequest,
 )
@@ -43,10 +44,10 @@ def _bound_fields(
 def bind_training_request(
     snapshot: ProtocolSnapshot, request: QsariaTrainingRequest | dict
 ) -> QsariaTrainingRequest:
-    """Apply the frozen split and scoring policy. LightGBM HPO uses all validation rows."""
+    """Apply the frozen split and scoring policy. Tabular HPO uses all validation rows."""
     data = protocol_training_fields(snapshot, request)
     bound = QsariaTrainingRequest.model_validate(data)
-    if bound.backend.name == "lightgbm" and bound.tuning.enabled:
+    if bound.backend.name in {"lightgbm", "sklearn"} and bound.tuning.enabled:
         data["tuning"] = {
             **bound.tuning.model_dump(),
             "objective": {
@@ -87,34 +88,97 @@ def bind_benchmark_request(
 
 
 def _benchmark_budget(request: QsariaBenchmarkRequest) -> dict:
-    from .tabular_representations import tabular_candidates_for_backend
+    from .hyperparameter_tuning import describe_backend_hyperparameters
+    from .tabular_representations import (
+        sklearn_benchmark_candidates,
+        tabular_candidates_for_backend,
+    )
     from .validation_budget import estimate_validation_budget
 
-    if request.validation.kind != "nested_cv":
-        # Each eligible backend applies its own tuning and representation policy.
+    nested = request.validation.kind == "nested_cv"
+    include_sklearn = "sklearn" in request.backends
+    if not nested and not include_sklearn:
         return estimate_validation_budget(request.validation)
 
+    trials = request.nested_search_trials or DEFAULT_NESTED_SEARCH_TRIALS
     budget = estimate_validation_budget(
-        request.validation,
-        candidate_count=request.nested_search_trials or DEFAULT_NESTED_SEARCH_TRIALS,
-        final_refit=False,
+        request.validation, candidate_count=trials if nested else None
     )
-    representations = []
-    if "lightgbm" in request.backends:
-        representations = [
-            item["representation_name"]
-            for item in tabular_candidates_for_backend(
-                "lightgbm",
-                single_default_protocol=(
-                    None if request.include_candidate_variants else "standard_qsar"
-                ),
+    candidates = []
+    for backend in request.backends:
+        if backend == "sklearn":
+            candidates.extend(
+                sklearn_benchmark_candidates(
+                    request.sklearn_estimators,
+                    include_candidate_variants=request.include_candidate_variants,
+                )
             )
-        ]
+        elif backend == "lightgbm" or (backend == "tabicl" and not nested):
+            candidates.extend(
+                tabular_candidates_for_backend(
+                    backend,
+                    representation_names=(
+                        request.tabicl_candidate_variants if backend == "tabicl" else None
+                    ),
+                    single_default_protocol=(
+                        None if request.include_candidate_variants else "standard_qsar"
+                    ),
+                )
+            )
+        elif backend == "chemprop" and not nested:
+            candidates.append(
+                {
+                    "backend_name": backend,
+                    "candidate_id": "chemprop_default",
+                    "representation_name": "molecular_graph",
+                }
+            )
+
+    rows = []
+    for candidate in candidates:
+        backend = candidate["backend_name"]
+        if candidate.get("estimator") == "dummy" or backend == "tabicl":
+            count = 1
+        elif nested:
+            count = trials
+        elif backend == "sklearn":
+            count = DEFAULT_SKLEARN_SEARCH_TRIALS
+        else:
+            count = describe_backend_hyperparameters(backend)["default_trials"]
+        rows.append(
+            {
+                **candidate,
+                **estimate_validation_budget(
+                    request.validation, candidate_count=count, backend_name=backend
+                ),
+            }
+        )
+    if include_sklearn:
+        # A mixed campaign may evaluate a fixed baseline beside tuned candidates.
+        # Expose a single per-candidate estimate only when all candidates share it.
+        profiles = {(row["formula"], row["candidate_count"]) for row in rows}
+        if len(profiles) == 1:
+            budget = {key: rows[0][key] for key in budget}
+        else:
+            budget = estimate_validation_budget(request.validation)
     budget.update(
-        representations=representations,
-        campaign_estimated_fits=budget["estimated_fits"] * len(representations),
+        representations=list(dict.fromkeys(row["representation_name"] for row in rows)),
+        campaign_estimated_fits=sum(row["estimated_fits"] for row in rows),
     )
-    excluded = [backend for backend in request.backends if backend != "lightgbm"]
+    if include_sklearn:
+        budget["candidate_budgets"] = rows
+        budget["assumptions"] = (
+            "Counts the planned model fits assuming each requested backend is available. "
+            "Random forest trees and SVC probability calibration add work within a pipeline fit."
+        )
+        if not nested and len(request.backends) > 1:
+            budget["assumptions"] += (
+                " Legacy backend counts are core fit equivalents. Backend-specific refits, "
+                "outlier variants and ensembles can add work."
+            )
+    excluded = [
+        backend for backend in request.backends if nested and backend not in {"lightgbm", "sklearn"}
+    ]
     if excluded:
         budget["excluded_backends"] = excluded
         names = ", ".join(excluded)

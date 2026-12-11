@@ -16,8 +16,10 @@ from .qsar_contracts import (
     NestedCVValidation,
     QsariaTrainingRequest,
     RepeatedHoldoutValidation,
+    SklearnConfig,
     StandardQsarValidation,
     ValidationConfig,
+    sklearn_tuning_parameters,
 )
 
 
@@ -26,6 +28,7 @@ def estimate_validation_budget(
     *,
     candidate_count: int | None = None,
     final_refit: bool | None = None,
+    backend_name: str | None = None,
 ) -> dict[str, Any]:
     """Count planned candidate/fold evaluations for one backend and representation.
 
@@ -105,6 +108,17 @@ def estimate_validation_budget(
 
     if test_only:
         guidance += " The two-way split evaluates a fixed configuration on the test partition."
+    if backend_name == "sklearn":
+        assumptions = (
+            "Counts pipeline.fit calls. Forest trees and SVC's internal probability calibration "
+            "add work within each call."
+        )
+        if kind in {"standard_qsar", "holdout", "repeated_holdout"} and not test_only:
+            final_refits = evaluation_splits
+            formula = "C + 1" if evaluation_splits == 1 else f"{evaluation_splits} × (C + 1)"
+            assumptions += (
+                " Each split refits the selected configuration on training and validation rows."
+            )
     if split_family == "random":
         guidance += " Random splitting can place close analogues in both partitions."
     elif split_family == "scaffold":
@@ -174,15 +188,35 @@ def training_budget(request: QsariaTrainingRequest) -> dict[str, Any]:
     if request.tuning.enabled:
         parameters = request.tuning.parameters
         if parameters is None:
-            parameters = default_tuning_parameter_names(request.backend.name, request.tuning.engine)
+            parameters = (
+                sklearn_tuning_parameters(
+                    request.backend.estimator, request.task_type, request.backend.kernel
+                )
+                if isinstance(request.backend, SklearnConfig)
+                else default_tuning_parameter_names(request.backend.name, request.tuning.engine)
+            )
         pinned = request.backend.model_dump(exclude_unset=True, exclude_none=True)
         if any(parameter not in pinned for parameter in parameters):
             candidates = request.tuning.n_trials
-    return estimate_validation_budget(request.validation, candidate_count=candidates)
+    return estimate_validation_budget(
+        request.validation, candidate_count=candidates, backend_name=request.backend.name
+    )
 
 
 def render_validation_budget(estimate: Mapping[str, Any]) -> str:
     """Explain a symbolic or request-bound estimate without assuming machine speed."""
+    if "candidate_budgets" in estimate:
+        rows = estimate["candidate_budgets"]
+        lines = [
+            f"Planned campaign budget across {len(rows)} candidates is {estimate['campaign_estimated_fits']} fits.",
+            *(
+                f"{row['candidate_id']}: {row['estimated_fits']} fits ({row['formula']}, C = {row['candidate_count']})."
+                for row in rows
+            ),
+            estimate["assumptions"],
+            estimate["guidance"],
+        ]
+        return "\n".join(lines)
     count = estimate["candidate_count"]
     total = estimate["estimated_fits"]
     formula = estimate["formula"]

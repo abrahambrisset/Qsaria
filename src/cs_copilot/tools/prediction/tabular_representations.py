@@ -145,6 +145,27 @@ def tabular_candidates_for_backend(
     ]
 
 
+def sklearn_benchmark_candidates(
+    estimators: List[str], *, include_candidate_variants: bool
+) -> List[Dict[str, Any]]:
+    """Cross the requested estimators with the campaign's tabular representations."""
+    representations = tabular_candidates_for_backend(
+        "sklearn",
+        single_default_protocol=None if include_candidate_variants else "standard_qsar",
+    )
+    return [
+        {
+            **row,
+            "estimator": estimator,
+            "candidate_id": tabular_candidate_id(
+                f"sklearn_{estimator}", row["representation_name"]
+            ),
+        }
+        for estimator in estimators
+        for row in representations
+    ]
+
+
 def describe_tabular_representations() -> Dict[str, Dict[str, Any]]:
     """Return all registered representation specs as dictionaries."""
     return {name: spec.as_dict() for name, spec in TABULAR_REPRESENTATIONS.items()}

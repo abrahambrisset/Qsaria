@@ -44,12 +44,15 @@ REPORTING_FILES = (
 
 SUPPORTING_SCIENTIFIC_FILES = (
     "src/cs_copilot/tools/prediction/catalog.py",
+    "src/cs_copilot/tools/prediction/ensemble_backend.py",
     "src/cs_copilot/tools/prediction/external_evaluation.py",
     "src/cs_copilot/tools/prediction/modeling_protocol.py",
     "src/cs_copilot/tools/prediction/nested_cv.py",
     "src/cs_copilot/tools/prediction/prediction_rows.py",
     "src/cs_copilot/tools/prediction/protocol_execution.py",
     "src/cs_copilot/tools/prediction/protocol_literature.py",
+    "src/cs_copilot/tools/prediction/sklearn_backend.py",
+    "src/cs_copilot/tools/prediction/sklearn_training.py",
     "src/cs_copilot/tools/prediction/training_orchestration.py",
     "src/cs_copilot/tools/prediction/validation_budget.py",
 )

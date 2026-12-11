@@ -199,6 +199,90 @@ def test_expand_candidates_includes_heavy_lightgbm_all():
     assert "lightgbm_morgan_rdkit_basic" not in candidate_ids
 
 
+@pytest.mark.parametrize("task", ["regression", "classification"])
+def test_expand_and_train_sklearn_candidates_keeps_estimator_and_representation(task, tmp_path):
+    captured = []
+    facade = SimpleNamespace(
+        backend_mapping=lambda: {"sklearn": SimpleNamespace(is_available=lambda: True)},
+        train_qsar_model=lambda **kwargs: captured.append(kwargs["request"]) or {},
+    )
+    toolkit = BenchmarkToolkit(training_toolkit=facade)
+    candidates = toolkit._expand_candidates(
+        task_type=task,
+        target_columns=["Y"],
+        requested_backends=["sklearn"],
+        include_candidate_variants=True,
+        requested_tabicl_variants=None,
+        training_profile="balanced",
+    )
+    validation = RepeatedHoldoutValidation(split_family="scaffold", n_repeats=2, seed=7)
+    for candidate in candidates:
+        toolkit._train_candidate(
+            candidate=candidate,
+            train_csv=str(tmp_path / "curated.csv"),
+            task_type=task,
+            smiles_column="smiles",
+            target_columns=["Y"],
+            candidate_dir=tmp_path / candidate["candidate_id"],
+            validation=validation,
+            compute=ComputeConfig(),
+            agent=_fake_agent(),
+            selection_metric="mae" if task == "regression" else "f1_macro",
+        )
+    assert [row["candidate_id"] for row in candidates] == [
+        f"sklearn_{r.backend.estimator}_{r.representation.name}" for r in captured
+    ]
+    assert {(r.backend.estimator, r.representation.name) for r in captured} == {
+        (estimator, rep)
+        for estimator in ("random_forest", "svm")
+        for rep in ("rdkit_all", "morgan_only", "morgan_count_only")
+    }
+    assert all(r.validation == validation and r.tuning.objective.subset == "all" for r in captured)
+
+
+@pytest.mark.parametrize("omit_score", [False, True])
+def test_sklearn_benchmark_default_uses_verified_validation_scores(
+    tmp_path, monkeypatch, omit_score
+):
+    source = tmp_path / "source.csv"
+    pd.DataFrame({"smiles": ["CC", "O", "N", "C"], "Y": [1, 2, 3, 4]}).to_csv(source, index=False)
+    validation_positions = [1, 3]
+
+    def train(*, request, **kwargs):
+        assert request.tuning.objective.metric == "rmse"
+        rmse = 1.0 if request.backend.estimator == "svm" else (None if omit_score else 2.0)
+        return {
+            "selection_split_payload": [{"val": validation_positions}],
+            "metrics": {"validation": {"n": 2, "rmse": rmse}},
+        }
+
+    training = SimpleNamespace(
+        backend_mapping=lambda: {"sklearn": SimpleNamespace(is_available=lambda: True)},
+        train_qsar_model=train,
+    )
+    toolkit = BenchmarkToolkit(training_toolkit=training)
+    monkeypatch.setattr(
+        toolkit,
+        "_register_and_persist_candidate",
+        lambda **kwargs: {"model_id": kwargs["candidate"]["candidate_id"]},
+    )
+    result = toolkit.benchmark_qsar_models(
+        str(source),
+        {
+            "task_type": "regression",
+            "target_columns": ["Y"],
+            "backends": ["sklearn"],
+            "include_candidate_variants": False,
+            "validation": {"kind": "holdout"},
+        },
+        str(tmp_path / "campaign"),
+        agent=_fake_agent(),
+    )
+    assert result["selection_metric"] == "rmse"
+    assert result["selection_status"] == ("incomparable" if omit_score else "selected")
+    assert result["best_overall_candidate"] == (None if omit_score else "sklearn_svm_rdkit_all")
+
+
 def test_rank_summary_rows_prefers_hardest_split_then_gap():
     toolkit = BenchmarkToolkit()
     ranked = toolkit._rank_summary_rows(

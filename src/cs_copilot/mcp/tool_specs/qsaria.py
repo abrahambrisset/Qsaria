@@ -161,7 +161,7 @@ SPECS: list[QsariaToolSpec] = [
         method="train_qsar_model",
         factory=training_toolkit,
         agent_name="qsaria_training",
-        summary="Train one selected Qsaria backend with experiment-scoped outputs.",
+        summary="Train a selected backend, including scikit-learn random forest, SVM and ridge, with experiment-scoped outputs.",
         read_only=False,
         output_paths={
             "bundle_dir": "training_bundles",

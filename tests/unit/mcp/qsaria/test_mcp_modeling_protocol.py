@@ -159,3 +159,49 @@ def test_nested_preview_and_request_replay_match_worker_settings(tmp_path):
         arguments = {"request": argument}
         apply_experiment_protocol(tool, experiment, arguments)
         assert arguments["request"] == preview["request"]
+
+
+def test_sklearn_ridge_runs_through_the_protocol_training_tool(tmp_path, monkeypatch):
+    from pathlib import Path
+    from zipfile import ZipFile
+
+    from cs_copilot.tools.prediction.qsar_training_toolkit import QSARTrainingToolkit
+
+    monkeypatch.setenv("USE_S3", "false")
+    monkeypatch.setenv("QSARIA_MCP_ALLOWED_INPUT_ROOTS", str(tmp_path))
+    dataset = tmp_path / "solubility.csv"
+    dataset.write_text(
+        "smiles,descriptor,logS\n" + "".join(f"CC,{i},{-0.1 * i}\n" for i in range(40))
+    )
+    fields = {**_fields(), "validation": {"kind": "holdout", "split_family": "random"}}
+    facade = ExperimentFacade(ExperimentManager(tmp_path))
+    preview = facade.preview_protocol(
+        fields,
+        request={
+            "backend": {"name": "sklearn", "estimator": "ridge", "alpha": 1.0},
+            "representation": {"kind": "precomputed", "feature_columns": ["descriptor"]},
+            "tuning": {"enabled": False},
+        },
+    )
+    experiment = facade.create("Fit a fixed ridge model", protocol=preview["snapshot"])
+    spec = next(s for s in SPECS if s.method == "train_qsar_model")
+    train = build_qsaria_tool(spec, QSARTrainingToolkit(), facade.manager)
+    run = asyncio.run(
+        train(
+            experiment_id=experiment["experiment_id"],
+            train_csv=str(dataset),
+            request=preview["request"],
+        )
+    )
+
+    assert run["estimator"] == "ridge"
+    assert preview["budget"]["estimated_fits"] == run["n_fits"] == 2
+    assert run["metrics"]["test"]["within_tolerance"] == 1
+    assert run["metrics"]["test"]["n"] == 4
+    registry = run["recommended_registry_payload"]
+    assert registry["model_id"].startswith("sklearn_ridge_")
+    assert Path(registry["model_path"]).is_file()
+    assert "test interne" in run["reporting_handoff"]["evaluation_metrics_markdown"]
+    assert run["reporting_handoff"]["report_facts"]["training_protocol"]["estimator"] == "ridge"
+    with ZipFile(run["training_bundle"]) as bundle:
+        assert any(member.endswith(".pkl") for member in bundle.namelist())

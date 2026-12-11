@@ -56,7 +56,7 @@ Pass that JSON to `QSARTrainingToolkit.train_qsar_model` as its `request`.
 For a benchmark, use a benchmark request such as `{"backends":["lightgbm"]}`
 and add `--benchmark` to the bind command. The protocol supplies the target,
 task, split, primary metric, and tolerance. Existing explicit target columns and
-task types must agree. LightGBM tuning uses the selected metric across the
+task types must agree. Scikit-learn and LightGBM tuning use the selected metric across the
 validation rows. Chemprop retains its native validation-loss tuning objective.
 The campaign compares candidates using the declared development metric on the
 same validation rows in every fold. It leaves the recommendation empty when
@@ -88,7 +88,7 @@ scaffolds can dominate fold scores. Holdout also supports clustering by
 chemical similarity. When future assays, laboratories or dates change,
 a labeled external dataset from that setting tests a different source of error.
 
-The preview counts **model fits per backend and representation**. Here C is
+The preview counts **model fits per estimator and representation**. Here C is
 the number of candidate hyperparameter configurations, R the number of repeats,
 and K the number of folds. A fixed model has C = 1. These counts cover the
 requested evaluation and any explicit final fit. Backend-specific selection
@@ -120,8 +120,8 @@ reduces the number of settings compared. Fewer outer folds change the amount
 of training data in each assessment. Freeze these choices before examining
 outer scores.
 
-Nested CV supports a single LightGBM target and either random or scaffold
-folds. Direct training and benchmark campaigns both default to **five search
+Nested CV supports one target per run with LightGBM or scikit-learn and either
+random or scaffold folds. Direct training and benchmark campaigns both default to **five search
 trials per outer fold and representation** when tuning at least one parameter.
 Set `tuning.n_trials` on a direct request or `nested_search_trials` on a
 campaign to change this budget. With the default five outer and three inner
@@ -153,6 +153,78 @@ data. A new search over that full development set costs its own inner folds
 and candidate fits. If you choose among representations after seeing outer
 scores, assess that choice on a fresh external set before reporting its
 generalization performance.
+
+## Train and compare scikit-learn models
+
+A three-way holdout costs **C + 1 fits** per scikit-learn estimator. After
+selecting on validation data, Qsaria refits on training and validation rows
+before scoring the test set. Repeating the split R times costs R × (C + 1).
+A two-way holdout and full training each use a fixed configuration. For
+K-fold evaluation with scikit-learn, choose `nested_cv`. Ordinary
+`cross_validation` is available for other supported backends.
+
+Set the backend name to `sklearn` in the same `train_qsar_model` request used
+above. Generated descriptors and fingerprints start from SMILES. To use
+existing numeric columns, choose a precomputed representation. Standard training
+searches five configurations for each tunable scikit-learn estimator by default
+and evaluates all validation rows. Outlier, activity-cliff and applicability-domain
+analysis are unavailable during scikit-learn training. Each fit learns
+its imputation statistics on the fitting rows. SVM and regularized linear
+models also learn their scaling there. The saved pipeline applies the same
+transformations to new rows. For prediction or external evaluation, a
+descriptor-only CSV is sufficient when it supplies every feature required by
+the registered model or by every member of an ensemble.
+
+| `backend.estimator` | Regression | Binary or multiclass classification |
+| --- | --- | --- |
+| `random_forest` | RandomForestRegressor | RandomForestClassifier |
+| `svm` | SVR | SVC with class probabilities |
+| `ridge` | Ridge, with penalty strength `alpha` | L2 LogisticRegression, with inverse penalty strength `C` |
+| `dummy` | Predict the training mean | Predict from the training class proportions |
+
+For a fixed Ridge model on solubility, use this `model.json` with the protocol
+bind command above.
+
+```json
+{
+  "backend": {"name": "sklearn", "estimator": "ridge", "alpha": 1.0},
+  "representation": {"kind": "generated", "name": "rdkit_all"},
+  "tuning": {"enabled": false}
+}
+```
+
+For a nested comparison on the same scaffold folds, save this as `campaign.json`.
+It requests one representation, two search trials for each tunable model and a
+fixed dummy reference. On three outer and two inner folds, each tunable model
+uses 15 fits and the dummy uses nine, for **69 fits total**. Fit counts measure
+calls to fit an estimator. Tree building and SVC's internal probability
+calibration affect runtime within a fit.
+
+```json
+{
+  "backends": ["lightgbm", "sklearn"],
+  "sklearn_estimators": ["random_forest", "svm", "ridge", "dummy"],
+  "include_candidate_variants": false,
+  "nested_search_trials": 2
+}
+```
+
+```bash
+qsaria-protocol show snapshot.json --request campaign.json --benchmark
+qsaria-protocol bind snapshot.json campaign.json --benchmark
+```
+
+Set `validation.n_outer_folds` and `validation.n_inner_folds` in the study
+before resolving the snapshot. Including `sklearn` with no estimator list
+compares random forest and SVM. Add `ridge` or `dummy` to include them.
+
+To deploy a consensus, train the selected members and persist each in the
+catalog. Pass their returned IDs as `model_ids`, with the same `target` and
+`task_type`, to `qsaria_ensemble_create_ensemble_from_catalog`. Regression
+accepts `median` (default) or `mean`. Classification accepts `majority_vote`
+(default) or `soft_vote`. Soft voting averages member probabilities by class
+label and predicts the class with the highest average. Evaluate the ensemble
+on a labeled dataset to measure whether combining members improves prediction.
 
 ## Use a personal or lab practice
 

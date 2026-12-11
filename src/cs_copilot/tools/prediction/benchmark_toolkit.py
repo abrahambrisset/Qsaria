@@ -33,6 +33,7 @@ from .qsar_contracts import (
     NestedCVValidation,
     QsariaBenchmarkRequest,
     QsariaTrainingRequest,
+    SklearnConfig,
     TabICLConfig,
     TuningConfig,
     TuningObjective,
@@ -54,6 +55,7 @@ from .qsar_validation_strategy import resolve_validation_strategy
 from .tabicl_toolkit import _clean_split_source_target_for_task
 from .tabular_representations import (
     get_tabular_representation,
+    sklearn_benchmark_candidates,
     tabular_candidates_for_backend,
 )
 from .training_orchestration import (
@@ -61,6 +63,7 @@ from .training_orchestration import (
     compute_regression_metrics,
     label_key,
 )
+from .validation_budget import estimate_validation_budget
 
 logger = logging.getLogger(__name__)
 
@@ -298,6 +301,7 @@ def _write_nested_benchmark_artifacts(result: Dict[str, Any]) -> None:
         columns=[
             "candidate_id",
             "backend_name",
+            "estimator",
             "representation_name",
             "status",
             "selection_score",
@@ -508,8 +512,10 @@ class BenchmarkToolkit(Toolkit):
         backends = self.training_toolkit.backend_mapping()
         available = [
             name
-            for name in ("chemprop", "lightgbm", "tabicl")
-            if task_type in BACKEND_CAPABILITIES[name].supported_task_types
+            for name in requested_backends or ("chemprop", "lightgbm", "tabicl")
+            if name in backends
+            and name in BACKEND_CAPABILITIES
+            and task_type in BACKEND_CAPABILITIES[name].supported_task_types
             and (
                 len(target_columns) == 1
                 or task_type in BACKEND_CAPABILITIES[name].multi_target_task_types
@@ -517,13 +523,10 @@ class BenchmarkToolkit(Toolkit):
             and backends[name].is_available()
         ]
 
-        if requested_backends:
-            filtered = [name for name in requested_backends if name in available]
-            if not filtered:
-                raise ValueError(
-                    f"No requested backends are available or compatible: {requested_backends}"
-                )
-            return filtered
+        if requested_backends and not available:
+            raise ValueError(
+                f"No requested backends are available or compatible: {requested_backends}"
+            )
         return available
 
     def _expand_lightgbm_candidates(
@@ -574,6 +577,7 @@ class BenchmarkToolkit(Toolkit):
         include_candidate_variants: bool,
         requested_tabicl_variants: Optional[List[str]],
         training_profile: str,
+        sklearn_estimators: Optional[List[str]] = None,
     ) -> List[Dict[str, Any]]:
         backends = self._resolve_backends(
             task_type=task_type,
@@ -594,6 +598,13 @@ class BenchmarkToolkit(Toolkit):
                 self._expand_lightgbm_candidates(
                     include_candidate_variants=include_candidate_variants,
                     training_profile=training_profile,
+                )
+            )
+        if "sklearn" in backends:
+            candidates.extend(
+                sklearn_benchmark_candidates(
+                    sklearn_estimators or ["random_forest", "svm"],
+                    include_candidate_variants=include_candidate_variants,
                 )
             )
         if "tabicl" in backends:
@@ -624,18 +635,22 @@ class BenchmarkToolkit(Toolkit):
         bundle_dir: Optional[str] = None,
     ) -> Dict[str, Any]:
         backend_name = candidate["backend_name"]
-        backend = {
-            "chemprop": ChempropConfig(),
-            "lightgbm": LightGBMConfig(),
-            "tabicl": TabICLConfig(),
-        }[backend_name]
+        if backend_name == "sklearn":
+            backend = SklearnConfig(estimator=candidate["estimator"])
+        else:
+            backend = {
+                "chemprop": ChempropConfig,
+                "lightgbm": LightGBMConfig,
+                "tabicl": TabICLConfig,
+            }[backend_name]()
         representation = (
             MolecularGraphRepresentation()
             if backend_name == "chemprop"
             else GeneratedRepresentation(name=candidate["representation_name"])
         )
         objective = None
-        if backend_name == "lightgbm" and selection_metric:
+        tune = backend_name != "tabicl" and candidate.get("estimator") != "dummy"
+        if tune and backend_name in {"lightgbm", "sklearn"} and selection_metric:
             objective = TuningObjective(
                 metric=selection_metric,
                 direction=_selection_direction(selection_metric),
@@ -649,9 +664,13 @@ class BenchmarkToolkit(Toolkit):
             validation=validation,
             **(endpoint or {}),
             tuning=TuningConfig(
-                enabled=backend_name != "tabicl",
+                enabled=tune,
                 objective=objective,
-                **({"n_trials": nested_search_trials} if nested_search_trials is not None else {}),
+                **(
+                    {"n_trials": nested_search_trials}
+                    if tune and nested_search_trials is not None
+                    else {}
+                ),
             ),
             compute=compute,
             backend=backend,
@@ -675,7 +694,10 @@ class BenchmarkToolkit(Toolkit):
         target_columns: List[str],
     ) -> str:
         target_label = ", ".join(target_columns)
-        return f"{candidate['backend_name'].upper()} {candidate['representation_name']} benchmark model for {target_label}"
+        family = candidate["backend_name"].upper()
+        if candidate.get("estimator"):
+            family += " " + candidate["estimator"]
+        return f"{family} {candidate['representation_name']} benchmark model for {target_label}"
 
     def _register_and_persist_candidate(
         self,
@@ -707,6 +729,8 @@ class BenchmarkToolkit(Toolkit):
             or {}
         )
         registry_toolkit = self._get_registry_toolkit()
+        registry_payload = result.get("recommended_registry_payload") or {}
+        estimator = {"estimator": candidate["estimator"]} if "estimator" in candidate else {}
         registry_toolkit.register_model(
             model_id=temporary_model_id,
             model_path=str(model_path),
@@ -718,6 +742,7 @@ class BenchmarkToolkit(Toolkit):
             tags={
                 "workflow_kind": "benchmark",
                 "candidate_id": candidate["candidate_id"],
+                **estimator,
                 "representation_name": candidate["representation_name"],
             },
             version="1.0.0",
@@ -729,9 +754,11 @@ class BenchmarkToolkit(Toolkit):
             source=result.get("candidate_train_csv") or result.get("train_csv"),
             known_metrics=metrics_payload if isinstance(metrics_payload, dict) else {},
             training_data_summary={
+                **(registry_payload.get("training_data_summary") or {}),
                 **endpoint,
                 "workflow_kind": "benchmark",
                 "candidate_id": candidate["candidate_id"],
+                **estimator,
                 "representation_name": candidate["representation_name"],
                 "benchmark_dataset_name": _benchmark_dataset_token(train_csv),
                 "benchmark_target_name": _benchmark_target_token(target_columns),
@@ -753,6 +780,9 @@ class BenchmarkToolkit(Toolkit):
             },
             inference_profile={
                 "feature_columns": list(result.get("feature_columns") or []),
+                "class_labels": list(result.get("class_labels") or []),
+                **(registry_payload.get("inference_profile") or {}),
+                **estimator,
                 "categorical_feature_columns": list(
                     result.get("categorical_feature_columns") or []
                 ),
@@ -761,6 +791,7 @@ class BenchmarkToolkit(Toolkit):
             selection_hints={
                 "workflow_kind": "benchmark",
                 "candidate_id": candidate["candidate_id"],
+                **estimator,
                 "representation_name": candidate["representation_name"],
             },
             applicability_domain=result.get("applicability_domain") or {},
@@ -810,6 +841,7 @@ class BenchmarkToolkit(Toolkit):
 
         row = {
             "candidate_id": candidate["candidate_id"],
+            **({"estimator": candidate["estimator"]} if "estimator" in candidate else {}),
             "model_id": persisted.get("model_id"),
             "backend": candidate["backend_name"],
             "representation": candidate["representation_name"],
@@ -895,6 +927,7 @@ class BenchmarkToolkit(Toolkit):
         return {
             **{key: value for key, value in row.items() if key.startswith("selection_")},
             "candidate_id": row.get("candidate_id"),
+            **({"estimator": row["estimator"]} if "estimator" in row else {}),
             "model_id": row.get("model_id"),
             "backend_name": row.get("backend"),
             "representation_name": row.get("representation"),
@@ -1230,22 +1263,32 @@ class BenchmarkToolkit(Toolkit):
         )
         direction = _selection_direction(metric)
         n_trials = request.nested_search_trials or DEFAULT_NESTED_SEARCH_TRIALS
-        planned_fits = validation.n_outer_folds * (validation.n_inner_folds * n_trials + 1)
         excluded = []
         candidates = []
+        available = self.training_toolkit.backend_mapping()
         for backend in request.backends:
             availability = "unsupported"
-            if backend != "lightgbm":
-                reason = "Nested cross-validation is implemented for LightGBM."
+            if backend not in {"lightgbm", "sklearn"}:
+                reason = "Nested cross-validation supports LightGBM and scikit-learn."
             elif len(request.target_columns) != 1:
-                reason = "Nested LightGBM evaluation requires exactly one target."
-            elif not self.training_toolkit.backend_mapping()[backend].is_available():
+                reason = f"Nested {backend} evaluation requires exactly one target."
+            elif backend not in available or not available[backend].is_available():
                 availability = "unavailable"
-                reason = "LightGBM is unavailable in this runtime."
+                reason = f"{backend} is unavailable in this runtime."
+            elif backend == "sklearn":
+                candidates.extend(
+                    sklearn_benchmark_candidates(
+                        request.sklearn_estimators,
+                        include_candidate_variants=request.include_candidate_variants,
+                    )
+                )
+                continue
             else:
-                candidates = self._expand_lightgbm_candidates(
-                    include_candidate_variants=request.include_candidate_variants,
-                    training_profile=training_profile,
+                candidates.extend(
+                    self._expand_lightgbm_candidates(
+                        include_candidate_variants=request.include_candidate_variants,
+                        training_profile=training_profile,
+                    )
                 )
                 continue
             excluded.append(
@@ -1264,11 +1307,15 @@ class BenchmarkToolkit(Toolkit):
                     request.target_columns[0]
                 ]
         for candidate in candidates:
+            trials = 1 if candidate.get("estimator") == "dummy" else n_trials
+            budget = estimate_validation_budget(
+                validation, candidate_count=trials, backend_name=candidate["backend_name"]
+            )
             row = {
                 **candidate,
                 "selection_score": None,
                 "outer_fold_assignment_digest": None,
-                "planned_fits": planned_fits,
+                "planned_fits": budget["estimated_fits"],
                 "n_fits": None,
             }
             rows.append(row)
@@ -1361,7 +1408,7 @@ class BenchmarkToolkit(Toolkit):
             row["n_fits"] for row in rows if type(row["n_fits"]) is int and row["n_fits"] >= 0
         ]
         costs = {
-            "planned_fits": planned_fits * len(candidates),
+            "planned_fits": sum(row["planned_fits"] for row in rows),
             "n_fits": sum(known_fits) if len(known_fits) == len(rows) else None,
             "reported_fits": sum(known_fits),
             "candidates_with_unreported_fits": len(rows) - len(known_fits),
@@ -1425,6 +1472,12 @@ class BenchmarkToolkit(Toolkit):
         requested_tabicl_variants = list(request.tabicl_candidate_variants)
         include_candidate_variants = request.include_candidate_variants
         selection_metric = request.selection_metric
+        if not selection_metric and "sklearn" in requested_backends:
+            selection_metric = (
+                request.scorecard_presentation.metric
+                if request.scorecard_presentation
+                else "rmse" if task_type == "regression" else "balanced_accuracy"
+            )
         selection_direction = _selection_direction(selection_metric) if selection_metric else None
         endpoint = request.model_dump(
             include={"unit", "absolute_error_tolerance", "scorecard_presentation"},
@@ -1494,6 +1547,7 @@ class BenchmarkToolkit(Toolkit):
             requested_backends=requested_backends,
             include_candidate_variants=effective_include_candidate_variants,
             requested_tabicl_variants=requested_tabicl_variants,
+            sklearn_estimators=request.sklearn_estimators,
             training_profile=effective_training_profile,
         )
         if not candidates:
@@ -1603,6 +1657,7 @@ class BenchmarkToolkit(Toolkit):
             persisted_model_mapping.append(
                 {
                     "candidate_id": candidate["candidate_id"],
+                    **({"estimator": candidate["estimator"]} if "estimator" in candidate else {}),
                     "model_id": persisted.get("model_id"),
                     "backend_name": candidate["backend_name"],
                     "representation_name": candidate["representation_name"],
@@ -1631,7 +1686,9 @@ class BenchmarkToolkit(Toolkit):
             digests = {row["selection_validation_rows_digest"] for row in scored}
             if len(digests - {None}) > 1:
                 comparability = "different_validation_rows"
-            elif None in digests:
+            elif None in digests or (
+                "sklearn" in requested_backends and 0 < len(scored) < len(candidate_rows)
+            ):
                 comparability = "unverified_validation_rows"
             elif len(scored) > 1:
                 comparability = "verified"
@@ -1704,6 +1761,7 @@ class BenchmarkToolkit(Toolkit):
             "candidate_inventory": [
                 {
                     "candidate_id": candidate["candidate_id"],
+                    **({"estimator": candidate["estimator"]} if "estimator" in candidate else {}),
                     "backend_name": candidate["backend_name"],
                     "representation_name": candidate["representation_name"],
                     "validation_protocol": benchmark_protocol,

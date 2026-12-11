@@ -14,8 +14,10 @@ from __future__ import annotations
 import json
 import math
 import shutil
+from collections import Counter
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+from urllib.parse import quote
 
 import numpy as np
 import pandas as pd
@@ -179,6 +181,28 @@ def classification_probability_column(
     return f"{prefix}probability_{label_slug}"
 
 
+def classification_probability_columns(
+    class_labels: Sequence[Any],
+    *,
+    target_column: Optional[str] = None,
+    primary_target: bool = True,
+) -> list[str]:
+    """Preserve historical names where unique; encode the original label on slug collisions."""
+    names = [
+        classification_probability_column(
+            label, index, target_column=target_column, primary_target=primary_target
+        )
+        for index, label in enumerate(class_labels)
+    ]
+    counts = Counter(names)
+    prefix = "" if primary_target else f"{target_column}_"
+    # A tilde cannot occur in a legacy slug. The encoded label is independent of class order.
+    return [
+        name if counts[name] == 1 else f"{prefix}probability_~{quote(label_key(label), safe='')}"
+        for label, name in zip(class_labels, names, strict=True)
+    ]
+
+
 def classification_probabilities_from_frame(
     frame: pd.DataFrame,
     class_labels: Sequence[Any],
@@ -187,6 +211,16 @@ def classification_probabilities_from_frame(
     primary_target: bool = True,
 ) -> Optional[pd.DataFrame]:
     """Read probabilities by class name, including the original TabICL column format."""
+    canonical_names = classification_probability_columns(
+        class_labels, target_column=target_column, primary_target=primary_target
+    )
+    if (
+        canonical_names
+        and len(set(canonical_names)) == len(canonical_names)
+        and all(name in frame for name in canonical_names)
+    ):
+        return frame.loc[:, canonical_names].set_axis(class_labels, axis=1)
+    # Historical outputs used either normalized names or the original TabICL label text.
     columns = []
     prefix = "" if primary_target else f"{target_column}_"
     for index, label in enumerate(class_labels):
@@ -227,15 +261,11 @@ def build_classification_prediction_frame(
 
     if probabilities is not None:
         probability_frame = probabilities.reset_index(drop=True)
-        for index, class_label in enumerate(list(class_labels)[: probability_frame.shape[1]]):
-            output[
-                classification_probability_column(
-                    class_label,
-                    index,
-                    target_column=target_column,
-                    primary_target=primary_target,
-                )
-            ] = pd.to_numeric(probability_frame.iloc[:, index], errors="coerce")
+        names = classification_probability_columns(
+            class_labels, target_column=target_column, primary_target=primary_target
+        )
+        for index, name in enumerate(names[: probability_frame.shape[1]]):
+            output[name] = pd.to_numeric(probability_frame.iloc[:, index], errors="coerce")
         if len(class_labels) == 2 and probability_frame.shape[1] >= 2:
             positive_column = (
                 "positive_probability"

@@ -35,6 +35,25 @@ def solubility_protocol():
     )
 
 
+def test_sklearn_protocol_freezes_selection_metric_and_previews_its_refit():
+    fields = solubility_protocol().protocol.model_dump(mode="json")
+    request = {
+        "backend": {"name": "sklearn", "estimator": "svm", "kernel": "linear"},
+        "representation": {"kind": "generated"},
+        "tuning": {"parameters": ["C"], "n_trials": 3},
+    }
+    plan = preview_modeling_protocol(fields, request=request)
+    assert plan["request"]["tuning"]["objective"] == {
+        "metric": "mae",
+        "direction": "minimize",
+        "subset": "all",
+    }
+    assert plan["budget"]["estimated_fits"] == 4
+    replayed = prepare_protocol_request(plan["snapshot"], request=request)
+    assert replayed == plan["request"]
+    assert replayed["backend"] == request["backend"]
+
+
 def test_bound_protocol_preserves_user_backend_overrides_through_json_roundtrip():
     snapshot = solubility_protocol()
     original = {
