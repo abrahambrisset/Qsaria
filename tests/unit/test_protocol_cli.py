@@ -94,6 +94,49 @@ def test_input_errors_report_to_stderr_without_partial_json(tmp_path, capsys):
         assert "Traceback" not in captured.err
 
 
+def test_review_concrete_nested_budget_while_stdout_remains_executable(tmp_path, capsys):
+    fields, request, snapshot = (
+        tmp_path / f"{name}.json" for name in ("fields", "model", "snapshot")
+    )
+    fields.write_text(
+        json.dumps(
+            {
+                "question": "Estimate aqueous solubility",
+                "endpoint": "logS",
+                "unit": "log(mol/L)",
+                "task_type": "regression",
+                "deployment": "new scaffolds",
+                "validation": {"kind": "nested_cv", "n_outer_folds": 3, "n_inner_folds": 2},
+            }
+        )
+    )
+    request.write_text(
+        json.dumps(
+            {
+                "backend": {"name": "lightgbm"},
+                "representation": {"kind": "generated"},
+                "tuning": {"n_trials": 4},
+            }
+        )
+    )
+    assert main(["resolve", str(fields), "--request", str(request)]) == 0
+    resolved = capsys.readouterr()
+    assert "27" in resolved.err
+    assert "budget" not in json.loads(resolved.out)
+    snapshot.write_text(resolved.out)
+    assert main(["show", str(snapshot), "--request", str(request)]) == 0
+    assert "27" in capsys.readouterr().out
+    assert main(["show", str(snapshot), "--benchmark"]) == 0
+    # Default nested campaign: 3 representations, 3 outer folds, 2 inner folds, 5 trials.
+    assert "99" in capsys.readouterr().out
+    assert main(["bind", str(snapshot), str(request)]) == 0
+    bound = capsys.readouterr()
+    assert "27" in bound.err
+    payload = json.loads(bound.out)
+    assert payload["tuning"]["n_trials"] == 4
+    assert "budget" not in payload
+
+
 def test_papers_exposes_provider_unavailability_as_json(monkeypatch, capsys):
     from cs_copilot.tools.prediction import protocol_literature
 
@@ -104,3 +147,28 @@ def test_papers_exposes_provider_unavailability_as_json(monkeypatch, capsys):
     monkeypatch.setattr(protocol_literature, "search_papers", unavailable)
     assert main(["papers", "solubility", "--limit", "1"]) == 1
     assert json.loads(capsys.readouterr().out)["status"] == "unavailable"
+
+
+def test_strategy_table_distinguishes_symbolic_and_bound_costs(capsys):
+    import re
+
+    def table(*args):
+        assert main(["strategies", *args]) == 0
+        return [re.split(r"  +", line) for line in capsys.readouterr().out.splitlines()]
+
+    default = table()
+    assert ["nested_cv", "5 outer × 3 inner scaffold folds", "C", "5 × (3 × C + 1)"] in default
+    assert ["full_train", "All training rows, fixed", "1", "1"] in default
+    numeric = table("--trials", "5")
+    assert [row[-1] for row in numeric if len(row) == 4][1:] == [
+        "5",
+        "5",
+        "1",
+        "15",
+        "26",
+        "80",
+        "1",
+    ]
+    assert main(["strategies", "--trials", "0"]) == 2
+    error = capsys.readouterr()
+    assert "positive integer" in error.err and not error.out

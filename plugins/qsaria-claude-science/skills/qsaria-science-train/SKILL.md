@@ -36,6 +36,10 @@ Verify metrics, split provenance, model files, applicability domain, smoke
 tests, gates, effective settings, candidate manifests, persistence plans,
 `report_facts`, and `report_tables`. A checkpoint is not a catalog model.
 
+For an evaluation-only nested CV run, hand the outer out-of-fold metrics,
+predictions, and fold manifest directly to Report. Registry handles a later
+deployment fit only when that fit produces a model.
+
 Build one fresh handoff with `agent="qsaria_training"` and
 `execution_mode="project_agent"`. After execution starts, record it exactly
 once and submit the normalized envelope with `host.submit_output`. A strict

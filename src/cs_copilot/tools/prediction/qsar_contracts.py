@@ -16,6 +16,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 TRAINING_CONTRACT_VERSION = "2.0"
 SEED_MIN = 1
 SEED_MAX = 2_147_483_647
+DEFAULT_NESTED_SEARCH_TRIALS = 5
 
 TaskType = Literal["regression", "classification", "multiclass_classification"]
 ProtocolMetric = Literal["rmse", "mae", "r2", "balanced_accuracy", "f1_macro"]
@@ -198,6 +199,16 @@ class CrossValidation(StrictContract):
     final_refit: bool = True
 
 
+class NestedCVValidation(StrictContract):
+    """Tune inside each outer training partition and assess its untouched test fold."""
+
+    kind: Literal["nested_cv"] = "nested_cv"
+    split_family: Literal["scaffold", "random"] = "scaffold"
+    n_outer_folds: int = Field(default=5, ge=2)
+    n_inner_folds: int = Field(default=3, ge=2)
+    seed: Optional[int] = Field(default=None, ge=SEED_MIN, le=SEED_MAX)
+
+
 class FullTrainValidation(StrictContract):
     kind: Literal["full_train"] = "full_train"
     seed: Optional[int] = Field(default=None, ge=0)
@@ -209,6 +220,7 @@ ValidationConfig = Annotated[
         HoldoutValidation,
         RepeatedHoldoutValidation,
         CrossValidation,
+        NestedCVValidation,
         FullTrainValidation,
     ],
     Field(discriminator="kind"),
@@ -414,6 +426,12 @@ class ComputeConfig(StrictContract):
         return self
 
 
+class DisabledApplicabilityDomain(StrictContract):
+    """Nested CV scores all held-out rows without a separately fitted domain analysis."""
+
+    enabled: Literal[False]
+
+
 class LightGBMConfig(StrictContract):
     name: Literal["lightgbm"] = "lightgbm"
     n_estimators: int = Field(default=500, ge=1)
@@ -503,10 +521,35 @@ class TrainingRequestBase(StrictContract):
     tuning: TuningConfig = Field(default_factory=TuningConfig)
     outlier_analysis: OutlierAnalysisConfig = Field(default_factory=OutlierAnalysisConfig)
     activity_cliffs: ActivityCliffConfig = Field(default_factory=ActivityCliffConfig)
-    applicability_domain: ApplicabilityDomainConfig = Field(
+    applicability_domain: Union[ApplicabilityDomainConfig, DisabledApplicabilityDomain] = Field(
         default_factory=ApplicabilityDomainConfig
     )
     compute: ComputeConfig = Field(default_factory=ComputeConfig)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _nested_evaluation_defaults(cls, raw):
+        if not isinstance(raw, dict):
+            return raw
+        validation = raw.get("validation")
+        kind = (
+            validation.get("kind")
+            if isinstance(validation, dict)
+            else getattr(validation, "kind", None)
+        )
+        if kind != "nested_cv":
+            return raw
+        tuning = raw.get("tuning", {})
+        if isinstance(tuning, TuningConfig):
+            tuning = tuning.model_dump(exclude_unset=True)
+        if isinstance(tuning, dict) and tuning.get("enabled", True):
+            tuning = {"n_trials": DEFAULT_NESTED_SEARCH_TRIALS, **tuning}
+        return {
+            "outlier_analysis": {"enabled": False},
+            "applicability_domain": {"enabled": False},
+            **raw,
+            "tuning": tuning,
+        }
 
     @model_validator(mode="after")
     def _validate_tolerance(self) -> "TrainingRequestBase":
@@ -541,6 +584,33 @@ class QsariaTrainingRequest(TrainingRequestBase):
     @model_validator(mode="after")
     def _backend_compatibility(self) -> "QsariaTrainingRequest":
         backend_name = self.backend.name
+        if isinstance(self.validation, NestedCVValidation):
+            if backend_name != "lightgbm":
+                raise ValueError("Nested CV currently supports LightGBM only.")
+            if len(self.target_columns) != 1:
+                raise ValueError("Nested CV requires one target column.")
+            if self.tuning.objective is not None and self.tuning.objective.subset != "all":
+                raise ValueError(
+                    "Nested CV tuning requires objective.subset='all' for each inner validation fold."
+                )
+            if self.backend.early_stopping_rounds:
+                raise ValueError("Nested CV requires early_stopping_rounds=0 for the outer refit.")
+            if self.outlier_analysis != OutlierAnalysisConfig(enabled=False):
+                raise ValueError(
+                    "Nested CV requires outlier_analysis.enabled=false and does not remove rows."
+                )
+            if not isinstance(self.applicability_domain, DisabledApplicabilityDomain):
+                raise ValueError(
+                    "Nested CV requires applicability_domain.enabled=false and scores all rows."
+                )
+            if self.activity_cliffs != ActivityCliffConfig():
+                raise ValueError(
+                    "Nested CV does not support activity-cliff analysis or feedback settings."
+                )
+        elif isinstance(self.applicability_domain, DisabledApplicabilityDomain):
+            raise ValueError(
+                "Disabling the applicability-domain stage is supported only for nested CV."
+            )
         if backend_name == "chemprop" and self.representation.kind != "molecular_graph":
             raise ValueError("Chemprop requires representation.kind='molecular_graph'.")
         if backend_name in {"lightgbm", "tabicl"} and self.representation.kind == "molecular_graph":
@@ -690,6 +760,11 @@ class QsariaBenchmarkRequest(StrictContract):
     target_columns: List[str] = Field(min_length=1)
     task_type: TaskType
     selection_metric: Optional[ProtocolMetric] = None
+    nested_search_trials: Optional[int] = Field(
+        default=None,
+        ge=1,
+        description="Inner search trials per outer fold and representation. Nested benchmarks default to 5.",
+    )
     unit: Optional[str] = Field(default=None, min_length=1, max_length=100)
     absolute_error_tolerance: Optional[float] = Field(default=None, ge=0, allow_inf_nan=False)
     backends: List[Literal["chemprop", "lightgbm", "tabicl"]] = Field(
@@ -704,6 +779,16 @@ class QsariaBenchmarkRequest(StrictContract):
 
     @model_validator(mode="after")
     def _validate_scientific_endpoint(self) -> "QsariaBenchmarkRequest":
+        if isinstance(self.validation, FullTrainValidation) or (
+            isinstance(self.validation, HoldoutValidation) and len(self.validation.split_sizes) == 2
+        ):
+            raise ValueError(
+                "This benchmark has no development validation rows to rank candidates or select a "
+                "winner. Use a three-way holdout, cross-validation, or nested CV for comparison. "
+                "Use a training request to fit a fixed model with this split."
+            )
+        if self.nested_search_trials is not None and self.validation.kind != "nested_cv":
+            raise ValueError("nested_search_trials requires nested_cv validation.")
         if self.absolute_error_tolerance is not None and (
             self.task_type != "regression" or len(self.target_columns) != 1
         ):
@@ -963,7 +1048,7 @@ class ResolvedTrainingPlan(StrictContract):
     tuning: TuningConfig
     outlier_analysis: OutlierAnalysisConfig
     activity_cliffs: ActivityCliffConfig
-    applicability_domain: ApplicabilityDomainConfig
+    applicability_domain: Union[ApplicabilityDomainConfig, DisabledApplicabilityDomain]
     effective_parameters: Dict[str, Any] = Field(default_factory=dict)
     runtime_paths: RuntimePaths
 

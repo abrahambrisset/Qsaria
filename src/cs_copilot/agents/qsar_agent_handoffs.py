@@ -229,6 +229,14 @@ def _collect_artifacts(
 
     for field in _ARTIFACT_FIELDS:
         add(field, training_payload.get(field))
+    nested = training_payload.get("nested_cv")
+    if isinstance(nested, Mapping):
+        for field in (
+            "outer_oof_predictions_path",
+            "fold_manifest_path",
+            "outer_fold_metrics_path",
+        ):
+            add(field, nested.get(field))
     for model in models:
         add(f"model_root:{model.model_id}", model.model_root)
         add(f"model_path:{model.model_id}", model.model_path)

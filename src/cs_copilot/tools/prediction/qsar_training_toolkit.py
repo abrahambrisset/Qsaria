@@ -545,6 +545,8 @@ def _compact_training_tool_result(result: Dict[str, Any]) -> Dict[str, Any]:
         "validation_strategy",
         "validation_strategy_type",
         "validation_aggregation",
+        "nested_cv",
+        "evaluation_only",
         "final_refit",
         "training_profile",
         "profile_reason",
@@ -882,6 +884,8 @@ class QSARTrainingToolkit(Toolkit):
 
     def describe_qsar_training_environment(self) -> Dict[str, Any]:
         """Describe compute and backend training availability."""
+        from .validation_budget import list_catalog
+
         return {
             "compute_environment": describe_compute_environment(),
             "backends": {
@@ -892,6 +896,7 @@ class QSARTrainingToolkit(Toolkit):
             "tabular_representations": describe_tabular_representations(),
             "automatic_tabular_representations": list(AUTOMATIC_TABULAR_REPRESENTATION_NAMES),
             "backend_hyperparameters": describe_backend_hyperparameters(),
+            "validation_strategies": list_catalog(),
             "tuning_engines": describe_tuning_engines(),
             "outlier_analysis": describe_outlier_analysis_policy(),
             "toolkit": "QSARTrainingToolkit",
@@ -1596,6 +1601,7 @@ class QSARTrainingToolkit(Toolkit):
             request = QsariaTrainingRequest.model_validate(request)
         train_csv = _resolve_existing_training_csv(train_csv, agent)
         normalized_backend = request.backend.name
+        nested_cv = request.validation.kind == "nested_cv"
         task_type = request.task_type
         smiles_column = request.smiles_column
         normalized_target_columns = list(request.target_columns)
@@ -1629,11 +1635,12 @@ class QSARTrainingToolkit(Toolkit):
         activity_cliff_similarity_threshold = request.activity_cliffs.similarity_threshold
         activity_cliff_top_k_neighbors = request.activity_cliffs.top_k_neighbors
         activity_cliff_flag_threshold = request.activity_cliffs.flag_threshold
-        requested_ad_methods = list(request.applicability_domain.methods)
-        requested_similarity_top_k = request.applicability_domain.similarity_top_k_neighbors
-        requested_similarity_percentile = (
-            request.applicability_domain.similarity_threshold_percentile
-        )
+        if not nested_cv:
+            requested_ad_methods = list(request.applicability_domain.methods)
+            requested_similarity_top_k = request.applicability_domain.similarity_top_k_neighbors
+            requested_similarity_percentile = (
+                request.applicability_domain.similarity_threshold_percentile
+            )
         requested_hyperparameter_tuning = request.tuning.model_dump(exclude_none=True)
         search_space = requested_hyperparameter_tuning.get("search_space")
         if isinstance(search_space, dict):
@@ -1746,7 +1753,26 @@ class QSARTrainingToolkit(Toolkit):
                     "durations": {"total_duration_seconds": 0.0, "steps": []},
                 }
 
-            if normalized_backend == "lightgbm":
+            if nested_cv:
+                from .nested_cv import run_nested_lightgbm_cv
+
+                result = run_nested_lightgbm_cv(
+                    train_csv=working_train_csv,
+                    request=request,
+                    output_dir=output_dir,
+                    feature_columns=normalized_feature_columns,
+                )
+                # Keep the enriched summary next to this run's immutable fold artifacts.
+                run_dir = Path(result["nested_cv"]["fold_manifest_path"]).parent
+                result["summary_path"] = str(run_dir / "cs_copilot_training_summary.json")
+                result["canonical_summary_path"] = result["summary_path"]
+                result["output_dir"] = str(run_dir)
+                result["train_csv"] = train_csv
+                result["validation_strategy"] = requested_validation_strategy
+                result["seed_policy"] = {"split_seed": result["nested_cv"]["seed"]}
+                if bundle_path:
+                    result["bundle_file_ref"] = bundle_path
+            elif normalized_backend == "lightgbm":
                 lightgbm_kwargs = {"bundle_path": bundle_path} if bundle_path else {}
                 result = self.lightgbm_toolkit.train_lightgbm_model(
                     train_csv=working_train_csv,
@@ -1841,9 +1867,13 @@ class QSARTrainingToolkit(Toolkit):
             "allow_heavy_compute": request.compute.allow_heavy_compute,
         }
         result["workflow"] = {
-            "kind": "single_training",
+            "kind": "nested_cv_evaluation" if nested_cv else "single_training",
             "validation": request.validation.model_dump(mode="json"),
         }
+        if nested_cv:
+            from .validation_budget import training_budget
+
+            result["workflow"]["fit_budget"] = training_budget(request)
 
         if not ((result.get("curation") or {}).get("artifacts")):
             curation_artifacts = latest_curation_artifacts(agent) if agent is not None else {}
@@ -1867,20 +1897,22 @@ class QSARTrainingToolkit(Toolkit):
                 target=normalized_target_columns[0],
                 tolerance=request.absolute_error_tolerance,
             )
-        result["recommended_registry_payload"] = self._recommended_registry_payload(
-            backend_name=normalized_backend,
-            task_type=task_type,
-            smiles_column=smiles_column,
-            target_columns=list(normalized_target_columns),
-            result=result,
-        )
-        split_registry_payloads = self._split_registry_payloads(
-            backend_name=normalized_backend,
-            task_type=task_type,
-            smiles_column=smiles_column,
-            target_columns=list(normalized_target_columns),
-            result=result,
-        )
+        split_registry_payloads = []
+        if not nested_cv:
+            result["recommended_registry_payload"] = self._recommended_registry_payload(
+                backend_name=normalized_backend,
+                task_type=task_type,
+                smiles_column=smiles_column,
+                target_columns=list(normalized_target_columns),
+                result=result,
+            )
+            split_registry_payloads = self._split_registry_payloads(
+                backend_name=normalized_backend,
+                task_type=task_type,
+                smiles_column=smiles_column,
+                target_columns=list(normalized_target_columns),
+                result=result,
+            )
         if len(split_registry_payloads) > 1 and (
             result.get("validation_strategy_type") != "cross_validation"
             or result.get("outlier_model_variants")

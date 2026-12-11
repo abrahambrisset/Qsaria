@@ -545,6 +545,7 @@ def apply_experiment_protocol(
     from cs_copilot.tools.prediction.protocol_execution import (
         bind_benchmark_request,
         bind_training_request,
+        protocol_training_fields,
         training_request_payload,
     )
     from cs_copilot.tools.prediction.qsar_contracts import (
@@ -565,13 +566,10 @@ def apply_experiment_protocol(
     if spec.method in training_models:
         request_type = training_models[spec.method]
         raw = arguments.get("request")
+        if isinstance(raw, request_type):
+            raw = {field: getattr(raw, field) for field in raw.model_fields_set}
         if isinstance(raw, dict):
-            raw = {
-                "task_type": snapshot.protocol.task_type,
-                "target_columns": [snapshot.protocol.endpoint],
-                **raw,
-            }
-            raw["validation"] = snapshot.protocol.validation.model_dump(mode="json")
+            raw = protocol_training_fields(snapshot, raw)
         request = request_type.model_validate(raw)
         bound = bind_training_request(snapshot, _to_unified_training_request(request))
         arguments["request"] = training_request_payload(bound)

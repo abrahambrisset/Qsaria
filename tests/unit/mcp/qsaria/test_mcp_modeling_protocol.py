@@ -128,3 +128,34 @@ def test_tampered_or_unspecified_protocol_cannot_be_frozen(tmp_path):
     with pytest.raises(ValueError, match="protocol is required"):
         facade.create("Solubility", practices=[{"rule_id": "lab"}])
     assert facade.list() == []
+
+
+def test_nested_preview_and_request_replay_match_worker_settings(tmp_path):
+    facade = ExperimentFacade(ExperimentManager(tmp_path))
+    fields = {
+        **_fields(),
+        "validation": {"kind": "nested_cv", "n_outer_folds": 3, "n_inner_folds": 2},
+    }
+    request = {
+        "backend": {"name": "lightgbm"},
+        "representation": {"kind": "generated"},
+        "tuning": {"n_trials": 4},
+    }
+    preview = facade.preview_protocol(fields, request=request)
+    assert preview["budget"]["estimated_fits"] == 27
+    assert "27" in preview["preview"]
+    experiment = facade.create("Evaluate solubility", protocol=preview["snapshot"])
+    reopened = facade.preview_protocol(
+        {}, previous_snapshot=experiment["modeling_protocol"], request=request
+    )
+    assert reopened == preview
+    tool = next(s for s in SPECS if s.method == "train_lightgbm_model")
+    # The stdio server hands a typed object to the synchronous adapter. A detached
+    # worker receives its JSON representation and replays the same frozen protocol.
+    for argument in (
+        LightGBMTrainingRequest.model_validate(preview["request"]),
+        preview["request"],
+    ):
+        arguments = {"request": argument}
+        apply_experiment_protocol(tool, experiment, arguments)
+        assert arguments["request"] == preview["request"]

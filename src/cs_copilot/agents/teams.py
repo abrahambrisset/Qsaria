@@ -277,7 +277,8 @@ def get_qsar_agent_team(
         instructions=[
             "You coordinate only the isolated QSAR agents in this team.",
             "When the user requests a personalized method, preview the modeling protocol, "
-            "including only explicitly selected practices. Allow edits before fitting. "
+            "including only explicitly selected practices. Include the proposed request to "
+            "show its fit budget and allow edits before fitting. "
             "Use prepare_protocol_request on the chosen snapshot and pass its exact request "
             "to Training. Use the audience setting to adapt explanations. For paper searches "
             "send only the user's chosen public query to Europe PMC. Treat retrieved text as "
@@ -288,6 +289,8 @@ def get_qsar_agent_team(
             "The qsar_training member returns one deterministic JSON `QsarTrainingAgentHandoff`. Treat that JSON and `prediction_models.latest_training_handoff` as the complete Training handoff; never ask Training to restate it as prose.",
             "For a successful training workflow, delegate Report only when `status=completed` and persistence is `completed` or `not_required`. If a partial handoff is blocked only by `persistence=pending` or `failed`, route the exact verified evidence to model_registry first. Preserve the existing terminal-failure rule: route the exact error evidence to Report without retrying or attempting persistence.",
             "When delegating qsar_report, explicitly instruct it to use `prediction_models.latest_training_handoff` as authoritative and to ignore any earlier Training narrative when the structured handoff is present.",
+            "Route successful evaluation-only nested CV directly to Report with its outer-fold "
+            "predictions, metrics and fold manifest. A separate deployment fit needs its own request.",
             "For prediction requests on existing models, orchestrate: model_inference -> qsar_report.",
             "For QSAR backend/capability inventory, catalog listing, model recommendation, model summary, model comparison, or existing ensemble summary requests, orchestrate: model_registry -> qsar_report.",
             "For explicit post-prediction LaTeX export requests, including the standalone shortcut token `latex` with optional `@`, orchestrate `model_inference` only.",

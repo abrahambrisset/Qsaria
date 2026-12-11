@@ -643,3 +643,31 @@ def test_validation_fingerprint_checks_actual_fold_membership_and_legacy_row_seq
     assert digest("tabicl", prepared, [[2], [1]]) != graph
     data.iloc[::-1].rename(columns={"SMI": "smiles"}).to_csv(prepared, index=False)
     assert digest("tabicl", prepared, [[1], [2]]) is None
+
+
+@pytest.mark.parametrize("selection_metric", ["mae", None])
+@pytest.mark.parametrize(
+    "validation",
+    [
+        {"kind": "full_train"},
+        {"kind": "holdout", "split_sizes": [0.8, 0.2]},
+        {"kind": "repeated_holdout", "split_sizes": [0.8, 0.2], "n_repeats": 2},
+    ],
+)
+def test_no_development_benchmark_stops_before_compute(tmp_path, validation, selection_metric):
+    output = tmp_path / "campaign"
+    # A plain sentinel has no model or resource APIs. No compute should start.
+    toolkit = BenchmarkToolkit(training_toolkit=object())
+    with pytest.raises(ValueError, match="no development validation rows.*training request"):
+        toolkit.benchmark_qsar_models(
+            train_csv="unused.csv",
+            output_dir=str(output),
+            agent=_fake_agent(),
+            request={
+                "task_type": "regression",
+                "target_columns": ["Y"],
+                "validation": validation,
+                "selection_metric": selection_metric,
+            },
+        )
+    assert not output.exists()

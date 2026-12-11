@@ -23,8 +23,19 @@ from pydantic import (
 )
 
 from .catalog import _atomic_write_catalog
-from .qsar_contracts import SEED_MAX, SEED_MIN, HoldoutValidation, StandardQsarValidation, TaskType
+from .qsar_contracts import (
+    SEED_MAX,
+    SEED_MIN,
+    CrossValidation,
+    FullTrainValidation,
+    HoldoutValidation,
+    NestedCVValidation,
+    RepeatedHoldoutValidation,
+    StandardQsarValidation,
+    TaskType,
+)
 from .qsar_contracts import ProtocolMetric as Metric
+from .validation_budget import estimate_validation_budget, render_validation_budget
 
 Text = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 Direction = Literal["minimize", "maximize"]
@@ -53,6 +64,10 @@ class _ProtocolHoldout(HoldoutValidation):
         return tuple(HoldoutValidation._valid_split_sizes(list(values)))
 
 
+class _ProtocolRepeatedHoldout(_ProtocolHoldout, RepeatedHoldoutValidation):
+    kind: Literal["repeated_holdout"] = "repeated_holdout"
+
+
 def _check_replay_seed(validation):
     if validation.seed is not None and not SEED_MIN <= validation.seed <= SEED_MAX:
         raise ValueError(f"A replayable validation seed must be between {SEED_MIN} and {SEED_MAX}")
@@ -60,7 +75,12 @@ def _check_replay_seed(validation):
 
 
 Validation = Annotated[
-    StandardQsarValidation | _ProtocolHoldout,
+    StandardQsarValidation
+    | _ProtocolHoldout
+    | _ProtocolRepeatedHoldout
+    | CrossValidation
+    | NestedCVValidation
+    | FullTrainValidation,
     Field(discriminator="kind"),
     AfterValidator(_check_replay_seed),
 ]
@@ -320,7 +340,7 @@ def revise_protocol(snapshot: ProtocolSnapshot, changes: Mapping[str, Any]) -> P
     )
 
 
-def render_protocol(snapshot: ProtocolSnapshot) -> str:
+def render_protocol(snapshot: ProtocolSnapshot, *, budget: Mapping[str, Any] | None = None) -> str:
     """Render the frozen choices and evidence at the user's selected explanation depth."""
     p = snapshot.protocol
     lines = [
@@ -339,6 +359,30 @@ def render_protocol(snapshot: ProtocolSnapshot) -> str:
         )
         lines.append(
             f"Validation uses a {split.split_family} holdout ({sizes}), seed {split.seed}."
+        )
+        if isinstance(split, _ProtocolRepeatedHoldout):
+            lines.append(f"Repeat the holdout {split.n_repeats} times.")
+    elif isinstance(split, NestedCVValidation):
+        lines.append(
+            f"Nested {split.split_family} cross-validation uses {split.n_outer_folds} outer folds "
+            f"and {split.n_inner_folds} inner folds, seed {split.seed}. "
+            "Inner folds select settings within each outer training partition. "
+            "The held-out outer fold assesses the selected model."
+        )
+    elif isinstance(split, CrossValidation):
+        lines.append(
+            f"Random {split.n_folds}-fold cross-validation runs {split.n_repeats} time(s), "
+            f"seed {split.seed}. The fold held back in each run is for validation."
+        )
+        if split.outer_test_size is not None:
+            lines.append(
+                f"Reserve one fixed {split.outer_test_size:.1%} test set before cross-validation."
+            )
+        if split.final_refit:
+            lines.append("The plan requests a final refit on development rows.")
+    elif isinstance(split, FullTrainValidation):
+        lines.append(
+            f"Fit on all rows, seed {split.seed}. Evaluation requires separate labeled data."
         )
     else:
         lines.append(f"Validation uses standard_qsar, seed {split.seed}.")
@@ -368,6 +412,7 @@ def render_protocol(snapshot: ProtocolSnapshot) -> str:
             lines.append(f"{field} supplied by {source}.")
     for rule in snapshot.overridden_rules:
         lines.append(f"Explicit choices override {rule.reference}.")
+    lines.append(render_validation_budget(budget or estimate_validation_budget(p.validation)))
     return "\n".join(lines)
 
 

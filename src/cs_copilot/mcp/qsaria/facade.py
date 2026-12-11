@@ -36,32 +36,22 @@ class ExperimentFacade:
         """Resolve explicit fields and selected practices without creating an experiment."""
 
         from cs_copilot.tools.prediction.modeling_protocol import (
-            render_protocol,
             replay_protocol,
             revise_protocol,
         )
         from cs_copilot.tools.prediction.protocol_execution import (
-            prepare_protocol_request,
             preview_modeling_protocol,
+            preview_protocol_snapshot,
         )
 
         if previous_snapshot is None:
-            result = preview_modeling_protocol(fields, practices)
-        else:
-            if practices:
-                raise ValueError(
-                    "A revision reuses the practices recorded in the previous snapshot."
-                )
-            snapshot = replay_protocol(previous_snapshot)
-            if fields:
-                snapshot = revise_protocol(snapshot, fields)
-            result = {
-                "snapshot": snapshot.model_dump(mode="json"),
-                "preview": render_protocol(snapshot),
-            }
-        if request is not None:
-            result["request"] = prepare_protocol_request(result["snapshot"], request, benchmark)
-        return result
+            return preview_modeling_protocol(fields, practices, request, benchmark)
+        if practices:
+            raise ValueError("A revision reuses the practices recorded in the previous snapshot.")
+        snapshot = replay_protocol(previous_snapshot)
+        if fields:
+            snapshot = revise_protocol(snapshot, fields)
+        return preview_protocol_snapshot(snapshot, request, benchmark)
 
     def search_protocol_papers(self, query: str, limit: int = 5) -> dict[str, Any]:
         """Send an explicit bibliographic query to Europe PMC for proposal evidence."""

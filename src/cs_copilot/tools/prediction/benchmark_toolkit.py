@@ -24,11 +24,13 @@ from cs_copilot.storage import S3
 from .backend_capabilities import BACKEND_CAPABILITIES
 from .model_registry_toolkit import ModelRegistryToolkit
 from .qsar_contracts import (
+    DEFAULT_NESTED_SEARCH_TRIALS,
     ChempropConfig,
     ComputeConfig,
     GeneratedRepresentation,
     LightGBMConfig,
     MolecularGraphRepresentation,
+    NestedCVValidation,
     QsariaBenchmarkRequest,
     QsariaTrainingRequest,
     TabICLConfig,
@@ -37,6 +39,7 @@ from .qsar_contracts import (
     ValidationConfig,
     canonical_validation_strategy,
 )
+from .qsar_reporting import REPORT_FACTS_SCHEMA_VERSION
 from .qsar_training_policy import (
     SEED_MAX,
     SEED_MIN,
@@ -52,6 +55,11 @@ from .tabicl_toolkit import _clean_split_source_target_for_task
 from .tabular_representations import (
     get_tabular_representation,
     tabular_candidates_for_backend,
+)
+from .training_orchestration import (
+    compute_classification_metrics,
+    compute_regression_metrics,
+    label_key,
 )
 
 logger = logging.getLogger(__name__)
@@ -216,6 +224,198 @@ def _validation_rows_digest(
 
 def _selection_direction(metric: str) -> str:
     return "minimize" if metric in {"rmse", "mae"} else "maximize"
+
+
+_NESTED_SELECTION_WARNING = (
+    "Choosing a representation or model family using these outer-fold scores can make the "
+    "winner's reported performance optimistic. Use an independent external dataset to "
+    "estimate the selected procedure's performance."
+)
+
+
+def _nested_outer_score(
+    nested: Dict[str, Any], *, observations: pd.Series, metric: str, task_type: str, folds: int
+) -> tuple[float, str]:
+    """Verify source-row coverage and reconstruct the pooled primary score from the outer OOF file."""
+    path = nested.get("outer_oof_predictions_path")
+    if not path:
+        raise ValueError("The outer out-of-fold prediction file is missing.")
+    with S3.open(str(path), "r") as handle:
+        oof = pd.read_csv(handle, usecols=["source_row_index", "outer_fold", "y_true", "y_pred"])
+    oof = oof.sort_values("source_row_index").reset_index(drop=True)
+    size = len(observations)
+    if (
+        nested.get("n_rows") != size
+        or not pd.api.types.is_integer_dtype(oof["source_row_index"])
+        or oof["source_row_index"].tolist() != list(range(size))
+        or not pd.api.types.is_integer_dtype(oof["outer_fold"])
+        or set(oof["outer_fold"]) != set(range(1, folds + 1))
+    ):
+        raise ValueError(
+            "Outer predictions must cover every source row exactly once across the requested folds."
+        )
+    if task_type == "regression":
+        try:
+            matches = all(
+                math.isclose(float(observed), float(reported), rel_tol=1e-12, abs_tol=1e-14)
+                for observed, reported in zip(observations, oof["y_true"], strict=True)
+            )
+        except (ValueError, TypeError):
+            matches = False
+        scores = compute_regression_metrics(observations, oof["y_pred"])
+    else:
+        matches = observations.map(label_key).equals(oof["y_true"].map(label_key))
+        scores = compute_classification_metrics(observations, oof["y_pred"])
+    if not matches:
+        raise ValueError("Outer observations differ from their source dataset rows.")
+    summary = nested.get("outer_oof_metrics") or {}
+    reported, measured = _safe_float(summary.get(metric)), _safe_float(scores.get(metric))
+    if (
+        scores.get("n") != size
+        or summary.get("n") != size
+        or measured is None
+        or reported is None
+        or not math.isclose(reported, measured, rel_tol=1e-9, abs_tol=1e-12)
+    ):
+        raise ValueError(
+            "The retained outer predictions do not reproduce a complete, finite primary score."
+        )
+    # Source IDs are consecutive and already sorted; the vector associates each
+    # original row with its holdout fold and is invariant to OOF file ordering.
+    assignment = hashlib.sha256(json.dumps(oof["outer_fold"].tolist()).encode()).hexdigest()
+    return measured, assignment
+
+
+def _write_nested_benchmark_artifacts(result: Dict[str, Any]) -> None:
+    rows = result["leaderboard"]
+    costs = result["cost"]
+    metric, direction = result["selection_metric"], result["selection_direction"]
+    status, winner = result["selection_status"], result["best_overall_candidate"]
+    warning = result["selection_warning"]
+    strategy = result["validation_strategy"]
+    table = pd.DataFrame(
+        rows,
+        columns=[
+            "candidate_id",
+            "backend_name",
+            "representation_name",
+            "status",
+            "selection_score",
+            "n_rows",
+            "planned_fits",
+            "n_fits",
+            "train_time_s",
+            "outer_fold_assignment_digest",
+            "reason",
+        ],
+    )
+    table.to_csv(result["leaderboard_path"], index=False)
+    display = table[
+        ["candidate_id", "status", "selection_score", "n_rows", "planned_fits", "n_fits"]
+    ].copy()
+    display.columns = [
+        "Candidate",
+        "Status",
+        f"Outer OOF {metric}",
+        "Rows",
+        "Planned fits",
+        "Reported fits",
+    ]
+    # Avoid an optional tabulate dependency for file rendering.
+    lines = [
+        "# Nested cross-validation benchmark",
+        "",
+        f"The protocol specifies {strategy['n_inner_folds']} inner tuning folds and "
+        f"{strategy['n_outer_folds']} outer evaluation folds. The primary metric is pooled {metric} ({direction}).",
+        "",
+    ]
+    table_lines = ["| " + " | ".join(display.columns) + " |", "|" + "---|" * len(display.columns)]
+    for fields in display.fillna("—").itertuples(index=False, name=None):
+        table_lines.append("| " + " | ".join(map(str, fields)) + " |")
+    lines.extend(table_lines)
+    lines += [
+        "",
+        f"Selection status: {status}.",
+        f"Proposed candidate: {winner}." if winner else "No unique candidate was selected.",
+        f"Total planned fits: {costs['planned_fits']}. Recorded fits: {costs['reported_fits']}.",
+    ]
+    if costs["candidates_with_unreported_fits"]:
+        lines.append(
+            f"Actual fit counts were unavailable for {costs['candidates_with_unreported_fits']} candidate(s)."
+        )
+    if status == "incomparable":
+        lines.append("Outer-fold row assignments differ between candidates.")
+    if warning:
+        lines += ["", warning]
+    for row in rows:
+        if row.get("reason"):
+            lines.append(f"- {row['candidate_id']} ({row['status']}): {row['reason']}")
+    for item in result["excluded_backends"]:
+        lines.append(f"- {item['backend_name']} ({item['status']}): {item['reason']}")
+    table_name = "outer_oof_candidates"
+    candidate_facts = [
+        {key: row.get(key) for key in table.columns if row.get(key) is not None} for row in rows
+    ]
+    result["reporting_handoff"] = {
+        "report_facts": {
+            "schema_version": REPORT_FACTS_SCHEMA_VERSION,
+            "report_kind": "benchmark",
+            "dataset": {
+                "path": result["train_csv"],
+                "task_type": result["task_type"],
+                "target_columns": result["target_columns"],
+                "unit": result.get("unit"),
+            },
+            "evaluation": {
+                "scope": "internal",
+                "evaluation_only": True,
+                "partition": "outer_oof",
+                "statement": "Each candidate is assessed with pooled out-of-fold predictions from its nested evaluation.",
+            },
+            "training_protocol": {
+                "validation_strategy": strategy,
+                "fit_budget": costs,
+                "seed_policy": result["campaign_seed_policy"],
+            },
+            "selection": {
+                "metric": metric,
+                "direction": direction,
+                "status": status,
+                "aggregation": result["selection_aggregation"],
+                "winner": winner,
+                "tied_candidates": result["tied_candidates"],
+                "warning": warning,
+            },
+            "candidate_results": candidate_facts,
+            "excluded_backends": result["excluded_backends"],
+            "artifacts": {
+                **{key: result[key] for key in ("leaderboard_path", "report_path", "summary_path")},
+                "candidates": {
+                    row["candidate_id"]: {
+                        key: row[key]
+                        for key in (
+                            "outer_oof_predictions_path",
+                            "outer_fold_metrics_path",
+                            "fold_manifest_path",
+                        )
+                        if row.get(key)
+                    }
+                    for row in rows
+                },
+            },
+            "tables_present": [table_name],
+        },
+        "report_tables": {
+            table_name: {
+                "title": "Nested benchmark outer-fold results",
+                "kind": table_name,
+                "rows": candidate_facts,
+                "markdown": "\n".join(table_lines),
+            }
+        },
+    }
+    Path(result["report_path"]).write_text("\n".join(lines) + "\n")
+    Path(result["summary_path"]).write_text(json.dumps(result, indent=2, allow_nan=False) + "\n")
 
 
 def _benchmark_dataset_token(train_csv: str) -> str:
@@ -418,6 +618,7 @@ class BenchmarkToolkit(Toolkit):
         validation: ValidationConfig,
         endpoint: Optional[Dict[str, Any]] = None,
         selection_metric: Optional[str] = None,
+        nested_search_trials: Optional[int] = None,
         compute: ComputeConfig,
         agent: Agent,
         bundle_dir: Optional[str] = None,
@@ -447,7 +648,11 @@ class BenchmarkToolkit(Toolkit):
             representation=representation,
             validation=validation,
             **(endpoint or {}),
-            tuning=TuningConfig(enabled=backend_name != "tabicl", objective=objective),
+            tuning=TuningConfig(
+                enabled=backend_name != "tabicl",
+                objective=objective,
+                **({"n_trials": nested_search_trials} if nested_search_trials is not None else {}),
+            ),
             compute=compute,
             backend=backend,
         )
@@ -1001,6 +1206,205 @@ class BenchmarkToolkit(Toolkit):
             lines.append("")
         return "\n".join(lines).strip() + "\n"
 
+    def _nested_benchmark(
+        self,
+        *,
+        request: QsariaBenchmarkRequest,
+        validation: NestedCVValidation,
+        train_csv: str,
+        output_dir: str,
+        bundle_dir: Optional[str],
+        agent: Agent,
+        training_profile: str,
+        campaign_seed_policy: Dict[str, Any],
+        endpoint: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        """Compare complete nested evaluations without registering an outer-fold estimator."""
+        root = Path(output_dir).expanduser().resolve()
+        root.mkdir(parents=True, exist_ok=True)
+        default_metric = "rmse" if request.task_type == "regression" else "balanced_accuracy"
+        metric = request.selection_metric or (
+            request.scorecard_presentation.metric
+            if request.scorecard_presentation
+            else default_metric
+        )
+        direction = _selection_direction(metric)
+        n_trials = request.nested_search_trials or DEFAULT_NESTED_SEARCH_TRIALS
+        planned_fits = validation.n_outer_folds * (validation.n_inner_folds * n_trials + 1)
+        excluded = []
+        candidates = []
+        for backend in request.backends:
+            availability = "unsupported"
+            if backend != "lightgbm":
+                reason = "Nested cross-validation is implemented for LightGBM."
+            elif len(request.target_columns) != 1:
+                reason = "Nested LightGBM evaluation requires exactly one target."
+            elif not self.training_toolkit.backend_mapping()[backend].is_available():
+                availability = "unavailable"
+                reason = "LightGBM is unavailable in this runtime."
+            else:
+                candidates = self._expand_lightgbm_candidates(
+                    include_candidate_variants=request.include_candidate_variants,
+                    training_profile=training_profile,
+                )
+                continue
+            excluded.append(
+                {
+                    "backend_name": backend,
+                    "status": availability,
+                    "reason": reason,
+                    "n_fits": 0,
+                }
+            )
+
+        rows = []
+        if candidates:
+            with S3.open(_agent_storage_path(train_csv), "r") as handle:
+                observations = pd.read_csv(handle, usecols=request.target_columns)[
+                    request.target_columns[0]
+                ]
+        for candidate in candidates:
+            row = {
+                **candidate,
+                "selection_score": None,
+                "outer_fold_assignment_digest": None,
+                "planned_fits": planned_fits,
+                "n_fits": None,
+            }
+            rows.append(row)
+            started = time.monotonic()
+            try:
+                result = self._train_candidate(
+                    candidate=candidate,
+                    train_csv=train_csv,
+                    task_type=request.task_type,
+                    smiles_column=request.smiles_column,
+                    target_columns=request.target_columns,
+                    candidate_dir=root / candidate["candidate_id"],
+                    validation=validation,
+                    endpoint=endpoint,
+                    selection_metric=metric,
+                    nested_search_trials=n_trials,
+                    compute=request.compute,
+                    agent=agent,
+                    bundle_dir=bundle_dir,
+                )
+            except Exception as exc:
+                logger.exception("Nested evaluation failed for %s", candidate["candidate_id"])
+                row.update(status="failed", reason=str(exc))
+                continue
+            finally:
+                row["train_time_s"] = round(time.monotonic() - started, 3)
+            nested = result.get("nested_cv") or {}
+            row.update(
+                {
+                    key: nested.get(key)
+                    for key in (
+                        "n_fits",
+                        "n_rows",
+                        "n_outer_folds",
+                        "n_inner_folds",
+                        "search_trials_per_outer",
+                        "outer_oof_predictions_path",
+                        "outer_fold_metrics_path",
+                        "fold_manifest_path",
+                    )
+                }
+            )
+            row["outer_oof_metrics"] = nested.get("outer_oof_metrics") or {}
+            try:
+                if (
+                    nested.get("n_outer_folds") != validation.n_outer_folds
+                    or nested.get("n_inner_folds") != validation.n_inner_folds
+                ):
+                    raise ValueError(
+                        "The recorded inner or outer fold count differs from the requested protocol."
+                    )
+                score, digest = _nested_outer_score(
+                    nested,
+                    observations=observations,
+                    metric=metric,
+                    task_type=request.task_type,
+                    folds=validation.n_outer_folds,
+                )
+            except (OSError, ValueError, TypeError, KeyError) as exc:
+                row.update(status="unverified", reason=str(exc))
+            else:
+                row.update(
+                    status="evaluated", selection_score=score, outer_fold_assignment_digest=digest
+                )
+
+        scored = [row for row in rows if row["status"] == "evaluated"]
+        assignments = {row["outer_fold_assignment_digest"] for row in scored}
+        winners = []
+        if not rows:
+            status = "unavailable"
+        elif len(assignments) > 1:
+            status = "incomparable"
+        elif len(scored) != len(rows):
+            status = "incomplete"
+        else:
+            rows.sort(key=lambda row: row["selection_score"], reverse=direction == "maximize")
+            winners = [
+                row["candidate_id"]
+                for row in rows
+                if row["selection_score"] == rows[0]["selection_score"]
+            ]
+            status = "selected" if len(winners) == 1 else "tied"
+        winner = winners[0] if status == "selected" else None
+        warning = (
+            _NESTED_SELECTION_WARNING
+            if len(scored) > 1 and status in {"selected", "tied"}
+            else None
+        )
+        known_fits = [
+            row["n_fits"] for row in rows if type(row["n_fits"]) is int and row["n_fits"] >= 0
+        ]
+        costs = {
+            "planned_fits": planned_fits * len(candidates),
+            "n_fits": sum(known_fits) if len(known_fits) == len(rows) else None,
+            "reported_fits": sum(known_fits),
+            "candidates_with_unreported_fits": len(rows) - len(known_fits),
+            "search_trials_per_outer_fold": n_trials,
+        }
+        report_path = root / "benchmark_report.md"
+        leaderboard_path = root / "leaderboard.csv"
+        summary_path = root / "benchmark_summary.json"
+        result = {
+            "workflow_kind": "benchmark",
+            "validation_protocol": "nested_cv",
+            "validation_strategy_type": "nested_cv",
+            "validation_strategy": canonical_validation_strategy(validation),
+            "evaluation_only": True,
+            "train_csv": train_csv,
+            "task_type": request.task_type,
+            "target_columns": list(request.target_columns),
+            "smiles_column": request.smiles_column,
+            **endpoint,
+            "selection_metric": metric,
+            "selection_direction": direction,
+            "selection_partition": "outer_oof",
+            "selection_aggregation": "pooled_outer_oof",
+            "selection_status": status,
+            "selection_warning": warning,
+            "tied_candidates": winners if status == "tied" else [],
+            "best_overall_candidate": winner,
+            "recommended_candidate_for_followup": winner,
+            "campaign_seed_policy": campaign_seed_policy,
+            "cost": costs,
+            "candidate_inventory": candidates,
+            "excluded_backends": excluded,
+            "candidate_results": rows,
+            "leaderboard": rows,
+            "persisted_model_mapping": [],
+            "output_dir": str(root),
+            "leaderboard_path": str(leaderboard_path),
+            "report_path": str(report_path),
+            "summary_path": str(summary_path),
+        }
+        _write_nested_benchmark_artifacts(result)
+        return result
+
     def benchmark_qsar_models(
         self,
         train_csv: str,
@@ -1029,6 +1433,9 @@ class BenchmarkToolkit(Toolkit):
         # The policy resolver deterministically derives every fold seed from this base.
         # Replay the same base in each candidate's public training request.
         seed = request.validation.seed
+        if seed is None and isinstance(request.validation, NestedCVValidation):
+            seed = 42  # Match direct nested evaluation and the protocol preview.
+        generated_seed = seed is None
         if seed is None:
             seed = secrets.randbelow(SEED_MAX - SEED_MIN + 1) + SEED_MIN
         effective_seed = max(SEED_MIN, min(SEED_MAX, seed))
@@ -1052,12 +1459,24 @@ class BenchmarkToolkit(Toolkit):
         effective_include_candidate_variants = include_candidate_variants
         campaign_seed_policy = protocol_policy["seed_policy"]
         campaign_seed_policy.update(campaign_seed=effective_seed, shared_across_candidates=True)
-        if request.validation.seed is None:
+        if generated_seed:
             campaign_seed_policy.update(
                 mode="generated_per_benchmark_campaign",
                 reproducibility_note="One generated campaign seed determines each candidate’s validation splits.",
             )
         campaign_seed_policy["reporting_text"] = seed_policy_reporting_text(campaign_seed_policy)
+        if isinstance(validation, NestedCVValidation):
+            return self._nested_benchmark(
+                request=request,
+                validation=validation,
+                train_csv=train_csv,
+                output_dir=output_dir,
+                bundle_dir=bundle_dir,
+                agent=agent,
+                training_profile=effective_training_profile,
+                campaign_seed_policy=campaign_seed_policy,
+                endpoint=endpoint,
+            )
         selection_policy = (
             {
                 "selection_metric": selection_metric,

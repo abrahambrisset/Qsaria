@@ -42,7 +42,8 @@ SPECS: list[QsariaLifecycleSpec] = [
             "task_type and deployment in fields, with optional audience, validation, metric, "
             "tolerance, accepted evidence, and explicitly selected inline practices. Supply "
             "previous_snapshot and changed fields to revise it. Optionally include a partial "
-            "training or benchmark request to receive an executable request. "
+            "training or benchmark request to receive an executable request and estimate "
+            "the number of fits using the proposed trial and fold counts. "
             "Use the accepted snapshot in create_experiment to freeze the protocol."
         ),
         read_only=True,

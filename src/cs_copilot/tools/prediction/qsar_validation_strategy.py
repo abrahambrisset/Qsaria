@@ -7,6 +7,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass
 from typing import Any, Dict, List, Mapping, Optional
 
+from .qsar_contracts import NestedCVValidation
 from .qsar_training_policy import (
     DEFAULT_QSAR_SPLIT_SIZES,
     resolve_seed_policy,
@@ -210,16 +211,55 @@ def resolve_validation_strategy(
             "final_refit",
         },
         "full_train": {"type", "seed"},
+        "nested_cv": {"type", "split_family", "n_outer_folds", "n_inner_folds", "seed"},
     }
     if strategy_type not in allowed_fields:
         raise ValueError(
             "Unsupported validation_strategy.type. Expected one of "
-            "holdout, repeated_holdout, cross_validation, full_train."
+            "holdout, repeated_holdout, cross_validation, full_train, nested_cv."
         )
     unexpected = sorted(set(strategy) - allowed_fields[strategy_type])
     if unexpected:
         raise ValueError(
             f"Unsupported validation_strategy fields for {strategy_type}: {', '.join(unexpected)}."
+        )
+    if strategy_type == "nested_cv":
+        nested = NestedCVValidation.model_validate(
+            {k: v for k, v in strategy.items() if k != "type"}
+        )
+        seed = nested.seed if nested.seed is not None else base_seed
+        seed_payload = _seed_policy_for_custom_strategy(
+            strategy_name="nested_cv",
+            run_count=1,
+            seed_policy_mode=seed_policy_mode,
+            seed_policy=seed_policy,
+            base_seed=42 if seed is None else seed,
+        )
+        seed = seed_payload["generated_split_seeds"][0]
+        runs = [
+            SplitRun(
+                label=f"nested_outer_{fold}",
+                backend_split_type="nested_cv",
+                primary=fold == 1,
+                split_family=nested.split_family,
+                seed=seed,
+                fold_index=fold,
+                n_folds=nested.n_outer_folds,
+            )
+            for fold in range(1, nested.n_outer_folds + 1)
+        ]
+        return _build_policy(
+            strategy_name="nested_cv",
+            strategy_type="nested_cv",
+            reason="Outer test folds assess choices selected on inner validation folds.",
+            split_runs=runs,
+            seed_policy=seed_payload,
+            validation_strategy={
+                **nested.model_dump(exclude={"kind"}),
+                "type": "nested_cv",
+                "seed": seed,
+            },
+            aggregation="outer_out_of_fold",
         )
     if strategy_type == "full_train":
         seed_payload = _seed_policy_for_custom_strategy(

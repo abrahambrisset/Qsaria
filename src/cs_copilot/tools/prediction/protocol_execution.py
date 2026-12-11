@@ -4,8 +4,12 @@ from __future__ import annotations
 
 from typing import Any
 
-from .modeling_protocol import ProtocolSnapshot, replay_protocol, resolve_protocol
-from .qsar_contracts import QsariaBenchmarkRequest, QsariaTrainingRequest
+from .modeling_protocol import ProtocolSnapshot, render_protocol, replay_protocol, resolve_protocol
+from .qsar_contracts import (
+    DEFAULT_NESTED_SEARCH_TRIALS,
+    QsariaBenchmarkRequest,
+    QsariaTrainingRequest,
+)
 
 
 def _bound_fields(
@@ -40,7 +44,7 @@ def bind_training_request(
     snapshot: ProtocolSnapshot, request: QsariaTrainingRequest | dict
 ) -> QsariaTrainingRequest:
     """Apply the frozen split and scoring policy. LightGBM HPO uses all validation rows."""
-    data = _bound_fields(snapshot, request)
+    data = protocol_training_fields(snapshot, request)
     bound = QsariaTrainingRequest.model_validate(data)
     if bound.backend.name == "lightgbm" and bound.tuning.enabled:
         data["tuning"] = {
@@ -55,6 +59,24 @@ def bind_training_request(
     return bound
 
 
+def protocol_training_fields(
+    snapshot: ProtocolSnapshot, request: QsariaTrainingRequest | dict
+) -> dict[str, Any]:
+    """Apply the split and defaults shared by unified and backend-specific requests."""
+    data = _bound_fields(snapshot, request)
+    validation = snapshot.protocol.validation
+    explicit = request.keys() if isinstance(request, dict) else request.model_fields_set
+    if validation.kind == "nested_cv":
+        for stage in ("tuning", "outlier_analysis", "applicability_domain"):
+            if stage not in explicit:
+                data.pop(stage, None)
+    if validation.kind == "full_train" or len(getattr(validation, "split_sizes", [])) == 2:
+        for stage in ("tuning", "outlier_analysis"):
+            if stage not in explicit:
+                data[stage] = {"enabled": False}
+    return data
+
+
 def bind_benchmark_request(
     snapshot: ProtocolSnapshot, request: QsariaBenchmarkRequest | dict
 ) -> QsariaBenchmarkRequest:
@@ -64,12 +86,75 @@ def bind_benchmark_request(
     return QsariaBenchmarkRequest.model_validate(data)
 
 
-def preview_modeling_protocol(fields: dict, practices: list[dict] | None = None) -> dict:
-    """Preview a new QSAR protocol from explicit settings and optional selected practices."""
-    from .modeling_protocol import render_protocol
+def _benchmark_budget(request: QsariaBenchmarkRequest) -> dict:
+    from .tabular_representations import tabular_candidates_for_backend
+    from .validation_budget import estimate_validation_budget
+
+    if request.validation.kind != "nested_cv":
+        # Each eligible backend applies its own tuning and representation policy.
+        return estimate_validation_budget(request.validation)
+
+    budget = estimate_validation_budget(
+        request.validation,
+        candidate_count=request.nested_search_trials or DEFAULT_NESTED_SEARCH_TRIALS,
+        final_refit=False,
+    )
+    representations = []
+    if "lightgbm" in request.backends:
+        representations = [
+            item["representation_name"]
+            for item in tabular_candidates_for_backend(
+                "lightgbm",
+                single_default_protocol=(
+                    None if request.include_candidate_variants else "standard_qsar"
+                ),
+            )
+        ]
+    budget.update(
+        representations=representations,
+        campaign_estimated_fits=budget["estimated_fits"] * len(representations),
+    )
+    excluded = [backend for backend in request.backends if backend != "lightgbm"]
+    if excluded:
+        budget["excluded_backends"] = excluded
+        names = ", ".join(excluded)
+        budget["assumptions"] += f" Nested evaluation excludes {names} (0 fits)."
+    return budget
+
+
+def preview_protocol_snapshot(
+    snapshot: ProtocolSnapshot, request: dict | None = None, benchmark: bool = False
+) -> dict:
+    """Render the reviewed protocol and estimate its cost against the actual request."""
+    from .validation_budget import estimate_validation_budget, training_budget
+
+    result = {"snapshot": snapshot.model_dump(mode="json")}
+    if benchmark:
+        campaign = bind_benchmark_request(snapshot, request if request is not None else {})
+        budget = _benchmark_budget(campaign)
+        if request is not None:
+            result["request"] = campaign.model_dump(mode="json")
+    elif request is None:
+        budget = estimate_validation_budget(snapshot.protocol.validation)
+    else:
+        training = bind_training_request(snapshot, request)
+        budget = training_budget(training)
+        result["request"] = training_request_payload(training)
+    result["budget"] = budget
+    result["preview"] = render_protocol(snapshot, budget=budget)
+    return result
+
+
+def preview_modeling_protocol(
+    fields: dict,
+    practices: list[dict] | None = None,
+    request: dict | None = None,
+    benchmark: bool = False,
+) -> dict:
+    """Preview the protocol and fit budget. Supply the proposed request to count its trials."""
 
     snapshot = resolve_protocol(fields, practices or [])
-    return {"snapshot": snapshot.model_dump(mode="json"), "preview": render_protocol(snapshot)}
+    return preview_protocol_snapshot(snapshot, request, benchmark)
 
 
 def prepare_protocol_request(snapshot: dict, request: dict, benchmark: bool = False) -> dict:

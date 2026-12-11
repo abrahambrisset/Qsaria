@@ -18,6 +18,7 @@ from sklearn.model_selection import RepeatedKFold, train_test_split
 from sklearn.preprocessing import StandardScaler
 
 from .backend import InvalidPredictionInputError
+from .qsar_contracts import NestedCVValidation
 
 
 def _murcko_scaffold_smiles(smiles: str) -> str:
@@ -264,6 +265,91 @@ def build_qsar_split_payload(
     raise InvalidPredictionInputError(
         f"Unsupported split_type for QSARIA split generation: {split_type}"
     )
+
+
+def build_nested_cv_split_payloads(
+    *,
+    df: pd.DataFrame,
+    n_outer_folds: int = 5,
+    n_inner_folds: int = 3,
+    split_family: str = "scaffold",
+    random_state: int,
+    smiles_column: str = "smiles",
+) -> List[Dict[str, Any]]:
+    """Return complete inner/outer assignments as absolute zero-based source-row positions."""
+    if random_state is None:
+        raise InvalidPredictionInputError("Nested CV split assignment requires a resolved seed.")
+    NestedCVValidation(
+        n_outer_folds=n_outer_folds,
+        n_inner_folds=n_inner_folds,
+        split_family=split_family,
+        seed=random_state,
+    )
+    scaffolds = None
+    if split_family == "scaffold":
+        if smiles_column not in df.columns:
+            raise InvalidPredictionInputError(
+                f"Scaffold nested CV requires SMILES column {smiles_column!r}."
+            )
+        scaffolds = [_murcko_scaffold_smiles(smiles) for smiles in df[smiles_column]]
+    rng = np.random.default_rng(random_state)
+
+    def partitions(
+        rows: list[int], fold_count: int, required_training_groups: int
+    ) -> list[list[int]]:
+        if scaffolds is None:
+            count = len(rows)
+            unit = "rows"
+        else:
+            by_scaffold: dict[str, list[int]] = {}
+            for row in rows:
+                by_scaffold.setdefault(scaffolds[row], []).append(row)
+            groups = list(by_scaffold.values())
+            count = len(groups)
+            unit = "distinct scaffolds"
+        if count < fold_count:
+            raise InvalidPredictionInputError(
+                f"Nested CV requires at least {fold_count} {unit} for {fold_count} folds; found {count}."
+            )
+        # Whole groups can be highly unequal. Limit their number per outer test
+        # fold so each training partition retains enough groups for its inner CV.
+        group_limit = count - required_training_groups
+        if group_limit * fold_count < count:
+            raise InvalidPredictionInputError(
+                f"{count} {unit} across {fold_count} outer folds cannot leave "
+                f"{required_training_groups} {unit} for inner folds in every training partition."
+            )
+        if scaffolds is None:
+            return [
+                sorted(chunk.tolist())
+                for chunk in np.array_split(rng.permutation(rows), fold_count)
+            ]
+        rng.shuffle(groups)
+        groups.sort(key=len, reverse=True)
+        folds = [[] for _ in range(fold_count)]
+        counts = [0] * fold_count
+        for group in groups:
+            eligible = (i for i in range(fold_count) if counts[i] < group_limit)
+            chosen = min(eligible, key=lambda i: len(folds[i]))
+            folds[chosen].extend(group)
+            counts[chosen] += 1
+        return [sorted(fold) for fold in folds]
+
+    all_rows = set(range(len(df)))
+    payload = []
+    for outer_index, test in enumerate(
+        partitions(sorted(all_rows), n_outer_folds, n_inner_folds), 1
+    ):
+        outer_train = all_rows.difference(test)
+        train = sorted(outer_train)
+        inner_folds = [
+            {"inner_fold": inner_index, "train": sorted(outer_train.difference(val)), "val": val}
+            for inner_index, val in enumerate(partitions(train, n_inner_folds, 1), 1)
+        ]
+        payload.append(
+            {"outer_fold": outer_index, "train": train, "test": test, "inner_folds": inner_folds}
+        )
+    return payload
 
 
 def build_repeated_kfold_split_payloads(

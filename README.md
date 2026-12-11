@@ -79,12 +79,15 @@ explicit strategies for:
 
 - holdout validation;
 - repeated holdout;
-- cross-validation;
+- ordinary random K-fold CV, including repeats;
+- nested LightGBM CV with random or scaffold folds;
 - full-data training;
 - random, scaffold, and cluster-based splitting where supported.
 
-Training requests use strict typed contracts so unsupported or inconsistent
-configurations are rejected before an experiment is executed.
+Preview a proposed run to see how many model fits it requires. Five outer folds,
+three inner folds, and five candidate settings use **80 fits per representation**.
+The [validation and budget guide](docs/modeling-protocol.md#choose-validation-for-the-question-and-fit-budget)
+compares the cost and scientific purpose of each strategy.
 
 ### Scientific analysis
 

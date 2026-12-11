@@ -35,8 +35,8 @@ factor of about 3.16 in concentration.
 
 An omitted or null validation seed resolves to 42 before review. An explicit
 seed must be an integer from 1 through 2,147,483,647, the range the native
-split policy preserves. The preview displays the split seed, and the run's
-split metadata records it as `random_state`. Reproducing row assignments
+split policy preserves. The preview displays the seed, which is recorded as
+`random_state` in holdout metadata and `seed` in the nested fold manifest. Reproducing row assignments
 requires the same input rows, in the same order, and splitter implementation.
 
 To prepare a single-model training request, save the following as `model.json`.
@@ -69,6 +69,90 @@ snapshot and the fields that changed. Create the experiment with the reviewed
 snapshot in the `protocol` argument to `qsaria_create_experiment`. Its scientific tools use
 the saved settings and the report context retains the snapshot. Experiments
 without a protocol continue to use the normal training contracts.
+
+## Choose validation for the question and fit budget
+
+Compare example designs before choosing a protocol. The command prints the
+core fit counts for one model and representation. Omit `--trials` to see
+formulas in terms of the candidate count C.
+
+```bash
+qsaria-protocol strategies --trials 5
+```
+
+Pick the split family to match deployment. A random split estimates performance
+when future compounds resemble the sampled chemistry. Scaffold splitting
+keeps each Bemis–Murcko core together and tests transfer to held-out cores.
+Check scaffold and class counts before committing to folds. A few large
+scaffolds can dominate fold scores. Holdout also supports clustering by
+chemical similarity. When future assays, laboratories or dates change,
+a labeled external dataset from that setting tests a different source of error.
+
+The preview counts **model fits per backend and representation**. Here C is
+the number of candidate hyperparameter configurations, R the number of repeats,
+and K the number of folds. A fixed model has C = 1. These counts cover the
+requested evaluation and any explicit final fit. Backend-specific selection
+refits, ensemble members and outlier variants can add work on the non-nested
+paths. Run a representative fit on your hardware to estimate its cost. A
+fold on fewer rows and a final fit on all development rows can take different
+amounts of time.
+
+| Strategy | Core fit budget | When to use it |
+| --- | --- | --- |
+| `standard_qsar` or three-way `holdout` | C | Screen a model quickly. Select on validation rows and score the untouched test rows once. Standard uses one random 80/10/10 partition. |
+| Two-way `holdout` | 1 | Evaluate one fixed configuration. There is no validation partition for tuning. |
+| `repeated_holdout` | R × C | Show sensitivity to the split seed. A molecule can occur in several test partitions or none. A two-way split again requires C = 1. |
+| `cross_validation` | K × R × C, plus one if `final_refit` is enabled | Every development row gets one out-of-fold prediction per repeat. If you use those folds to tune, reserve an independent test with `outer_test_size` to assess the selected procedure. Ordinary CV uses random folds. |
+| `nested_cv` | outer folds × (inner folds × C + 1) | Estimate how the complete selection procedure transfers to an unseen fold. All tuning occurs inside each outer training partition. The one additional fit per outer fold refits its inner winner. |
+| `full_train` | 1 | Fit fixed settings on all supplied rows after choosing a model. Evaluate the resulting predictor on independent labeled data. |
+
+Use a training request for `full_train` or a two-way holdout, including repeated
+two-way holdouts. These strategies have no development validation rows for ranking
+benchmark candidates. Use a three-way holdout, cross-validation, or nested CV to
+compare candidates.
+
+For inexpensive screening, one fixed scaffold holdout costs one core fit.
+Three repeated scaffold holdouts with fixed settings cost three. For a
+selection-aware estimate with one LightGBM representation, three outer folds,
+two inner folds and three candidates cost **21 fits**. Five outer folds, three
+inner folds and five trials cost **80 fits**. Lowering the number of trials
+reduces the number of settings compared. Fewer outer folds change the amount
+of training data in each assessment. Freeze these choices before examining
+outer scores.
+
+Nested CV supports a single LightGBM target and either random or scaffold
+folds. Direct training and benchmark campaigns both default to **five search
+trials per outer fold and representation** when tuning at least one parameter.
+Set `tuning.n_trials` on a direct request or `nested_search_trials` on a
+campaign to change this budget. With the default five outer and three inner
+folds, the five-trial search costs **80 fits** per representation. An explicit
+50-trial search costs **755 fits**. Disabling tuning or fixing every selected
+parameter still evaluates that configuration on each inner fold (20 fits).
+For a benchmark with three eligible representations, the 80-fit plan totals
+240 fits. Use the request-aware preview to see the eligible representations
+and total for a specific campaign.
+
+To run nested scaffold validation on the solubility example, replace the value
+of `validation` in `study.json` with the following object.
+
+```json
+{"kind": "nested_cv", "split_family": "scaffold", "n_outer_folds": 5, "n_inner_folds": 3, "seed": 42}
+```
+
+```bash
+qsaria-protocol resolve study.json > snapshot.json
+qsaria-protocol show snapshot.json --request model.json
+qsaria-protocol bind snapshot.json model.json > training-request.json
+```
+
+Nested CV returns pooled outer-fold predictions, fold scores and a manifest
+of split assignments and inner trials. Each outer row is scored once after
+the inner winner is fixed. It produces an evaluation result. To deploy one
+fixed configuration, budget one additional training fit on the development
+data. A new search over that full development set costs its own inner folds
+and candidate fits. If you choose among representations after seeing outer
+scores, assess that choice on a fresh external set before reporting its
+generalization performance.
 
 ## Use a personal or lab practice
 

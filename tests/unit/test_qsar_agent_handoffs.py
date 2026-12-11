@@ -25,6 +25,36 @@ def _execution(name, payload, *, failed=False):
     return SimpleNamespace(tool_name=name, result=result, tool_call_error=failed)
 
 
+def test_nested_evaluation_routes_verified_outer_evidence_without_persistence(tmp_path):
+    references = {}
+    for field, name in (
+        ("outer_oof_predictions_path", "predictions.csv"),
+        ("outer_fold_metrics_path", "metrics.csv"),
+        ("fold_manifest_path", "folds.json"),
+    ):
+        path = tmp_path / name
+        path.touch()
+        references[field] = str(path)
+    facts = {"evaluation_only": True, "outer_oof_metrics": {"mae": 0.37}}
+    handoff = build_qsar_training_agent_handoff(
+        [
+            _execution(
+                "train_lightgbm_model",
+                {
+                    "evaluation_only": True,
+                    "validation_strategy_type": "nested_cv",
+                    "nested_cv": references,
+                    "reporting_handoff": {"report_facts": facts},
+                },
+            )
+        ]
+    )
+    assert handoff.status == "completed"
+    assert handoff.persistence.status == "not_required"
+    assert {artifact.name: artifact.path for artifact in handoff.artifacts} == references
+    assert handoff.report_facts == facts
+
+
 def test_training_handoff_preserves_canonical_facts_tables_and_all_models(tmp_path):
     bundle = tmp_path / "training_bundle.zip"
     bundle.write_bytes(b"zip")

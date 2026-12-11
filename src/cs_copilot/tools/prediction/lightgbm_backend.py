@@ -265,7 +265,7 @@ class LightGBMBackend(PredictionBackend):
                     f"Categorical feature column '{column}' is missing from the feature frame."
                 )
             mapping = dict((category_mappings or {}).get(column) or {})
-            if not mapping:
+            if category_mappings is None:
                 for raw_value in encoded[column].tolist():
                     normalized = _normalize_category_value(raw_value)
                     if normalized is None or normalized in mapping:

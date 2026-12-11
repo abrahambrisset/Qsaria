@@ -66,6 +66,10 @@ Stop before persistence when the effective workflow contradicts the delegated
 contract. Never change backend, split, seed, validation, representation, or
 method after failure.
 
+For an evaluation-only nested CV run, hand the outer out-of-fold metrics,
+predictions, and fold manifest directly to Report. Registry handles a later
+deployment fit only when that fit produces a model.
+
 Preserve candidate manifests, recommended registry payloads,
 `report_facts`, `report_tables`, and persistence plans exactly. A checkpoint is
 not a catalog model. When persistence is not confirmed, recommend a separate

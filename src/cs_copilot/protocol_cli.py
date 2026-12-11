@@ -16,6 +16,15 @@ def _parser() -> argparse.ArgumentParser:
         description="Prepare and review a QSAR protocol before starting an experiment.",
     )
     commands = parser.add_subparsers(dest="command", required=True)
+    strategies = commands.add_parser(
+        "strategies", help="Compare validation strategies and model-fit budgets"
+    )
+    strategies.add_argument(
+        "--trials",
+        type=int,
+        metavar="N",
+        help="Candidate configurations per search (default: symbolic C)",
+    )
     resolve = commands.add_parser("resolve", help="Resolve protocol fields into a snapshot")
     resolve.add_argument("fields", type=Path, metavar="FIELDS.json")
     resolve.add_argument(
@@ -28,6 +37,18 @@ def _parser() -> argparse.ArgumentParser:
     )
     show = commands.add_parser("show", help="Read a verified snapshot in its chosen audience mode")
     show.add_argument("snapshot", type=Path, metavar="SNAPSHOT.json")
+    for command in (resolve, show):
+        command.add_argument(
+            "--request",
+            type=Path,
+            metavar="REQUEST.json",
+            help="Estimate model fits using the proposed request and its trial count",
+        )
+        command.add_argument(
+            "--benchmark",
+            action="store_true",
+            help="Estimate a benchmark campaign (uses campaign defaults unless --request is given)",
+        )
     bind = commands.add_parser("bind", help="Build an executable request from a reviewed snapshot")
     bind.add_argument("snapshot", type=Path, metavar="SNAPSHOT.json")
     bind.add_argument("request", type=Path, metavar="REQUEST.json")
@@ -73,29 +94,58 @@ def _read_object(path: Path) -> dict:
 
 
 def _dispatch(args: argparse.Namespace) -> dict | list | str:
+    if args.command == "strategies":
+        from .tools.prediction.validation_budget import list_catalog
+
+        estimates = list_catalog(args.trials)
+        rows = [("Strategy", "Example design", "C", "Core fits")]
+        for item in estimates:
+            count = item["candidate_count"]
+            total = item["estimated_fits"]
+            rows.append(
+                (
+                    item["kind"],
+                    item["design"],
+                    str(count) if count is not None else "C",
+                    str(total) if total is not None else item["formula"],
+                )
+            )
+        widths = [max(map(len, column)) for column in zip(*rows, strict=True)]
+        table = [
+            "  ".join(cell.ljust(w) for cell, w in zip(row, widths, strict=True)).rstrip()
+            for row in rows
+        ]
+        table.append(
+            "C counts candidate configurations per search. Fits are per backend and representation."
+        )
+        table.append("Backend-specific refits, outlier variants and ensemble members can add work.")
+        return "\n".join(table)
     if args.command == "papers":
         from .tools.prediction.protocol_literature import search_papers
 
         return search_papers(args.query, args.limit)
-    if args.command == "bind":
-        from .tools.prediction.protocol_execution import prepare_protocol_request
-
-        return prepare_protocol_request(
-            _read_object(args.snapshot), _read_object(args.request), benchmark=args.benchmark
-        )
-
     from .tools.prediction.modeling_protocol import (
         PracticeStore,
-        render_protocol,
         replay_protocol,
         resolve_protocol,
     )
 
-    if args.command == "show":
-        return render_protocol(replay_protocol(_read_object(args.snapshot)))
-    if args.command == "resolve":
-        rules = [PracticeStore(path).inspect(rule_id) for path, rule_id in args.practice]
-        return resolve_protocol(_read_object(args.fields), rules).model_dump(mode="json")
+    if args.command in {"resolve", "show", "bind"}:
+        from .tools.prediction.protocol_execution import preview_protocol_snapshot
+        from .tools.prediction.validation_budget import render_validation_budget
+
+        if args.command == "resolve":
+            rules = [PracticeStore(path).inspect(rule_id) for path, rule_id in args.practice]
+            snapshot = resolve_protocol(_read_object(args.fields), rules)
+        else:
+            snapshot = replay_protocol(_read_object(args.snapshot))
+        request = _read_object(args.request) if args.request is not None else None
+        plan = preview_protocol_snapshot(snapshot, request, args.benchmark)
+        if args.command == "show":
+            return plan["preview"]
+        # Keep stdout directly usable as a snapshot or an executable request.
+        print(render_validation_budget(plan["budget"]), file=sys.stderr)
+        return plan["request"] if args.command == "bind" else plan["snapshot"]
 
     store = PracticeStore(args.store)
     if args.action == "list":

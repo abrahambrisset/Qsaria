@@ -372,7 +372,7 @@ Prompt example:
 
 ### 7.2 Standard Training
 
-`standard_qsar` is the only named protocol. It applies one random 80/10/10
+`standard_qsar` is the default validation strategy. It applies one random 80/10/10
 split. Chemprop uses its molecular graph, LightGBM uses `rdkit_all` with 50
 Optuna/TPE trials by default, and TabICL uses `rdkit_all`. Post-selection
 outlier analysis runs whenever it is applicable.
@@ -391,9 +391,9 @@ Prompts:
 @qsaria Train a TabICL standard_qsar model for pEC50.
 ```
 
-For a general training request, QSARIA should use `standard_qsar`. It should
-not invent repeated holdout, scaffold, cluster, or cross-validation unless
-explicitly requested.
+For a general training request, QSARIA uses `standard_qsar`. Request a different
+validation strategy explicitly or preview a modeling protocol to compare split
+choices and their fit budgets before training.
 
 ### 7.3 Custom Holdout
 
@@ -580,20 +580,24 @@ Practical rule:
 - a stronger existing catalog model does not block persisting a new run as
   `workflow_demo`.
 
-## 11. What Is Not Active Currently
+## 11. Choosing a validation strategy
 
-Cross-validation and nested cross-validation are not active paths. They were
-removed from the current workflow until a clean scikit-learn based
-implementation is added.
+| Question | Strategy | Work for a fixed model |
+| --- | --- | --- |
+| How well does the model predict on one held-out sample? | `standard_qsar` (random 80/10/10) or a custom `holdout` | One core fit |
+| How much does the score vary across splits? | `repeated_holdout` with random, scaffold or cluster partitions | One core fit per repeat |
+| How well does the model predict across development rows? | Random `cross_validation`, with an optional reserved test set | One core fit per fold and repeat, plus an optional final development fit |
+| How well does an inner tuning procedure transfer to unseen molecules or cores? | LightGBM `nested_cv`, with random or scaffold folds | Outer folds × (inner folds + 1) fits for a fixed configuration |
+| How do I train a selected configuration for deployment? | `full_train` | One fit on the supplied rows. Evaluation requires independent labels. |
 
-The currently supported validation vocabulary is:
-
-- `holdout`
-- `repeated_holdout`
-- `split_family`: `random`, `scaffold`, `cluster`
-- `split_sizes`: `[train, validation, test]`
-- `n_repeats`
-- `selection_metric`
+With tuning, each candidate adds fits on the validation partitions used for
+selection. The nested defaults for training and benchmarking use five outer
+scaffold folds, three inner folds and five tuning trials. This costs 80 fits
+per representation. Explicitly requesting 50 nested trials costs 755 fits.
+Each outer fold is assessed once
+after selection. A nested run produces evaluation artifacts. Budget a separate
+fit for a deployable model. For definitions, request-specific previews and
+examples with multiple representations, see the [modeling protocol guide](modeling-protocol.md#choose-validation-for-the-question-and-fit-budget).
 
 ## 12. Useful Prompt Examples
 

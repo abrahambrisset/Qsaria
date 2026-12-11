@@ -351,6 +351,37 @@ def test_training_v2_handoff_normalizes_facts_and_limits_tables_to_three():
     assert tables["final_test_comparison"]["markdown"].count("outlier_filtered") == 3
 
 
+def test_nested_cv_report_uses_pooled_outer_predictions_and_preserves_budget():
+    metrics = {"n": 90, "mae": 0.6, "bias": -0.1, "rmse": 0.8}
+    result = {
+        "backend_name": "lightgbm",
+        "task_type": "regression",
+        "target_columns": ["logS"],
+        "validation_strategy_type": "nested_cv",
+        "metrics": {"outer_oof": metrics},
+        "nested_cv": {
+            "n_outer_folds": 3,
+            "n_inner_folds": 2,
+            "n_fits": 15,
+            "n_rows": 90,
+            "outer_oof_metrics": metrics,
+            "fold_manifest_path": "folds.json",
+            "outer_oof_predictions_path": "oof.csv",
+            "outer_fold_metrics_path": "scores.csv",
+        },
+        "workflow": {"fit_budget": {"estimated_fits": 15}},
+    }
+    report = build_training_reporting_handoff(result)
+    facts = report["report_facts"]
+    assert facts["evaluation"]["heading_key"] == "nested_cv_outer_fold_results"
+    assert facts["training_protocol"]["fit_budget"] == {"estimated_fits": 15}
+    assert facts["validation_studies"]["nested_cv"]["outer_oof_metrics"] == metrics
+    assert facts["artifacts"]["outer_oof_predictions_path"] == "oof.csv"
+    assert "0.6" in facts["scorecards"]["outer_oof"]
+    assert "pooled outer-fold predictions" in report["evaluation_metrics_markdown"]
+    assert "test final réservé" not in report["training_protocol_summary"]
+
+
 def test_training_v2_handoff_marks_cv_without_outer_test_as_internal():
     handoff = build_training_reporting_handoff(
         {

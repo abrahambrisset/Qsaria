@@ -10,6 +10,7 @@ from cs_copilot.tools.prediction.protocol_execution import (
     bind_benchmark_request,
     bind_training_request,
     prepare_protocol_request,
+    preview_modeling_protocol,
 )
 from cs_copilot.tools.prediction.qsar_contracts import (
     QsariaTrainingRequest,
@@ -68,6 +69,58 @@ def test_benchmark_selection_and_training_guard_match_the_protocol():
         bind_benchmark_request(snapshot, {"target_columns": ["pIC50"]})
 
 
+def test_nested_budget_uses_executable_request_and_benchmark_representations():
+    fields = solubility_protocol().protocol.model_dump(mode="json")
+    fields["validation"] = {"kind": "nested_cv", "n_outer_folds": 3, "n_inner_folds": 2}
+    fixed = {"backend": {"name": "lightgbm"}, "representation": {"kind": "generated"}}
+    request = {**fixed, "tuning": {"n_trials": 4}}
+    plan = preview_modeling_protocol(fields, request=request)
+    assert plan["request"]["tuning"]["n_trials"] == 4
+    assert plan["budget"]["estimated_fits"] == 27
+    assert "27" in plan["preview"]
+    for training in (
+        fixed,
+        QsariaTrainingRequest.model_validate(
+            {**fixed, "task_type": "regression", "target_columns": ["logS"]}
+        ),
+    ):
+        bound = bind_training_request(resolve_protocol(fields), training)
+        assert bound.tuning.n_trials == 5
+    explicit = preview_modeling_protocol(fields, request={**fixed, "tuning": {"n_trials": 50}})
+    assert explicit["budget"]["estimated_fits"] == 303
+    fixed["tuning"] = {"enabled": False}
+    assert preview_modeling_protocol(fields, request=fixed)["budget"]["estimated_fits"] == 9
+    generic = preview_modeling_protocol(fields)
+    assert generic["budget"]["estimated_fits"] is None
+    assert generic["snapshot"] == plan["snapshot"]
+
+    campaign = {"backends": ["lightgbm", "tabicl"], "nested_search_trials": 4}
+    budget = preview_modeling_protocol(fields, request=campaign, benchmark=True)["budget"]
+    assert budget["estimated_fits"] == 27
+    assert budget["excluded_backends"] == ["tabicl"]
+    assert budget["representations"] == ["rdkit_all", "morgan_only", "morgan_count_only"]
+    assert budget["campaign_estimated_fits"] == 81
+    campaign.update(include_candidate_variants=False)
+    campaign.pop("nested_search_trials")
+    budget = preview_modeling_protocol(fields, request=campaign, benchmark=True)["budget"]
+    assert budget["campaign_estimated_fits"] == 33
+
+
+@pytest.mark.parametrize(
+    "validation",
+    [{"kind": "full_train"}, {"kind": "holdout", "split_sizes": [0.8, 0.2]}],
+)
+def test_binding_disables_only_omitted_validation_dependent_stages(validation):
+    fields = solubility_protocol().protocol.model_dump(mode="json")
+    snapshot = resolve_protocol({**fields, "validation": validation})
+    request = {"backend": {"name": "lightgbm"}, "representation": {"kind": "generated"}}
+    bound = bind_training_request(snapshot, request)
+    assert not bound.tuning.enabled
+    assert not bound.outlier_analysis.enabled
+    with pytest.raises(ValueError, match="requires a validation subset"):
+        bind_training_request(snapshot, {**request, "tuning": {"enabled": True}})
+
+
 @pytest.mark.parametrize(
     "validation,expected_seed",
     [
@@ -110,3 +163,25 @@ def test_native_split_matches_preview_across_training_and_campaign(validation, e
         assert split["metadata"]["random_state"] == expected_seed
         outcomes.append(split)
     assert outcomes[0] == outcomes[1]
+
+
+@pytest.mark.parametrize(
+    "validation",
+    [
+        {"kind": "full_train"},
+        {"kind": "holdout", "split_sizes": [0.8, 0.2]},
+        {"kind": "repeated_holdout", "split_sizes": [0.8, 0.2], "n_repeats": 2},
+    ],
+)
+def test_benchmark_preview_requires_development_rows_even_without_request(validation):
+    from cs_copilot.tools.prediction.protocol_execution import preview_protocol_snapshot
+
+    fields = solubility_protocol().protocol.model_dump(
+        include={"question", "endpoint", "task_type", "unit", "metric", "deployment"}
+    )
+    fields["validation"] = validation
+    snapshot = resolve_protocol(fields)
+    assert "preview" in preview_protocol_snapshot(snapshot)
+    for request in (None, {}):
+        with pytest.raises(ValueError, match="no development validation rows.*three-way holdout"):
+            preview_protocol_snapshot(snapshot, request, benchmark=True)

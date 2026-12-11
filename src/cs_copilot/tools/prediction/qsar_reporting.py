@@ -227,7 +227,11 @@ def _protocol_scorecards(result: Mapping[str, Any], *, external: bool = False) -
             values = {"external": _mapping(result.get("metrics"))}
     else:
         by_split = _mapping(result.get("metrics"))
-        values = {part: by_split[part] for part in ("validation", "test") if by_split.get(part)}
+        values = {
+            part: by_split[part]
+            for part in ("validation", "test", "outer_oof")
+            if by_split.get(part)
+        }
     cards: Dict[str, str] = {}
     for label, measured in values.items():
         if not isinstance(measured, Mapping):
@@ -242,7 +246,11 @@ def _protocol_scorecards(result: Mapping[str, Any], *, external: bool = False) -
         cards[label] = render_scorecard(
             measured,
             task_type=task,
-            split=f"external / {label}" if external else label,
+            split=(
+                f"external / {label}"
+                if external
+                else ("pooled outer-fold predictions" if label == "outer_oof" else label)
+            ),
             primary_metric=presentation.get("metric"),
             direction=presentation.get("direction"),
             unit=result.get("unit"),
@@ -450,6 +458,16 @@ def _training_metric_rows(result: Mapping[str, Any]) -> List[Dict[str, Any]]:
         return rows
 
     metrics = result.get("metrics") or {}
+    if isinstance(metrics.get("outer_oof"), Mapping):
+        rows.append(
+            {
+                "source": "pooled outer-fold predictions",
+                "target": target,
+                "ad_subset": "all",
+                "n": metrics["outer_oof"].get("n"),
+                "metrics": metrics["outer_oof"],
+            }
+        )
     if isinstance(metrics.get("validation"), Mapping):
         rows.append(
             {
@@ -618,7 +636,13 @@ def _ad_markdown(ad: Mapping[str, Any], *, source_label: str = "training") -> st
 
 
 def _artifacts_markdown(payload: Mapping[str, Any]) -> str:
+    payload = {**payload, **_mapping(payload.get("nested_cv"))}
     groups = {
+        "Nested cross-validation": (
+            "fold_manifest_path",
+            "outer_fold_metrics_path",
+            "outer_oof_predictions_path",
+        ),
         "Archive complete": ("training_bundle", "bundle_file_ref", "bundle_download_tag"),
         "Session training": ("output_dir", "summary_path", "config_path", "splits_path"),
         "Predictions": ("validation_predictions_path", "test_predictions_path", "predictions_path"),
@@ -1246,6 +1270,15 @@ def _compact_fold_and_campaign_facts(result: Mapping[str, Any]) -> Dict[str, Any
 def _evaluation_scope(result: Mapping[str, Any], *, metrics_status: str) -> Dict[str, Any]:
     strategy_type = str(result.get("validation_strategy_type") or "").lower()
     strategy = _mapping(result.get("validation_strategy"))
+    if strategy_type == "nested_cv":
+        return {
+            "scope": "internal",
+            "heading_key": "nested_cv_outer_fold_results",
+            "statement": (
+                "Inner folds select hyperparameters. Each outer training partition is refitted "
+                "and predicts its held-out rows once. The pooled score estimates this procedure."
+            ),
+        }
     # A normal holdout test split remains internal evidence.  Only the
     # explicitly requested outer test of a CV contract is external within a
     # training workflow; separately labelled datasets use the dedicated
@@ -1441,7 +1474,20 @@ def build_training_reporting_handoff(result: Mapping[str, Any]) -> Dict[str, Any
             f"test={result.get('test_count')}"
         )
     tuning = result.get("hyperparameter_tuning") or {}
-    if isinstance(tuning, Mapping):
+    nested = _mapping(result.get("nested_cv"))
+    if nested:
+        decision = (
+            "Nested cross-validation completed. The experiment produced an evaluation scorecard."
+        )
+        protocol_lines.extend(
+            [
+                f"- Outer folds: {nested['n_outer_folds']}. Inner folds per outer fold: {nested['n_inner_folds']}.",
+                f"- Completed fits: {nested['n_fits']}. Pooled outer-fold predictions: {nested['n_rows']}.",
+                "- Each outer fold used settings selected within its training partition. "
+                "A deployment model requires a separate full-data fit.",
+            ]
+        )
+    elif tuning and isinstance(tuning, Mapping):
         objective = tuning.get("objective") or {}
         protocol_lines.extend(
             [
@@ -1501,6 +1547,14 @@ def build_training_reporting_handoff(result: Mapping[str, Any]) -> Dict[str, Any
                 **variant_table,
             }
     report_facts = _training_report_facts(result, metrics_status=str(metrics_status or ""))
+    if nested:
+        report_facts["validation_studies"]["nested_cv"] = _json_safe(nested)
+        report_facts["training_protocol"]["fit_budget"] = _json_safe(
+            _mapping(result.get("workflow")).get("fit_budget")
+        )
+        for key in ("fold_manifest_path", "outer_fold_metrics_path", "outer_oof_predictions_path"):
+            if nested.get(key):
+                report_facts["artifacts"][key] = nested[key]
     cards = _protocol_scorecards(result)
     if cards:
         report_facts["scorecards"] = cards
