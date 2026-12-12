@@ -11,10 +11,10 @@
   ],
   "source": {
     "repository": "https://github.com/abrahambrisset/Qsaria",
-    "commit": "530b86efa099aa4ed8e6ab7d1f32bdb9caf80842",
-    "tree": "a72607a5497c01e4be362348befe4b8b36cfd884",
-    "signed_tree": "sha256:59aa039b782a33f06c8e5c4e9b5f02f6b36d560f66e66f55fbabdc6c73bb9f45",
-    "describe": "v1.0.0-alpha-9-g530b86e",
+    "commit": "8ca35c2008fefb0dd9903762225106fdf0ddbbd2",
+    "tree": "715ab25e9df7f29b22872f80a352ca87a6570141",
+    "signed_tree": "sha256:556fe37921d8a9639de20d65c0f64d8d808ba7a7abb812bd0bfe3047d873471c",
+    "describe": "v1.0.0-alpha-11-g8ca35c2",
     "dirty": false
   },
   "contracts": {
@@ -29,8 +29,8 @@
       "handoff_schema": "sha256:fcb1db75c95bf630607e6236125989545003b0ac7628f18dd74780be31ed74b3",
       "scientific_invariants": "sha256:f5d2decdf4d38dfc3d2ca9a1a1d061a013cc7042c3defa932b75b34d5d2f4d8e"
     },
-    "runtime": "sha256:863d92a3cda51658f106c0906ccf2711822ed0c0161e7aebf54e1b4283b9e56c",
-    "bundle": "sha256:6a69da0c9b8ecbc3fd544c4a8b7ea9e467e7edf45fe1334d06b6656f400c52a3"
+    "runtime": "sha256:7d45f59072669436ea91c48b5c91e04ae4337b85ad543d4c9664de3474ab86d8",
+    "bundle": "sha256:11604703e26fd32aa09de0579e968aa42ab13308f1ff78608421c63cb8c3c270"
   },
   "runtime_bootstrap_validation": "automated_validate_shared_runtime",
   "scientific_pilot": {
