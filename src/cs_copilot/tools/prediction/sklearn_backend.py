@@ -12,6 +12,7 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
+from sklearn.base import BaseEstimator, OneToOneFeatureMixin, TransformerMixin
 from sklearn.dummy import DummyClassifier, DummyRegressor
 from sklearn.ensemble import RandomForestClassifier, RandomForestRegressor
 from sklearn.impute import SimpleImputer
@@ -19,6 +20,7 @@ from sklearn.linear_model import LogisticRegression, Ridge
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 from sklearn.svm import SVC, SVR
+from sklearn.utils.validation import check_is_fitted, validate_data
 
 from cs_copilot.storage import S3
 
@@ -48,6 +50,29 @@ from .training_orchestration import (
 
 SKLEARN_ESTIMATORS = ("random_forest", "svm", "ridge", "dummy")
 SCALED_ESTIMATORS = {"svm", "ridge"}
+CLIPPED_FEATURE_COUNT = "prediction_clipped_feature_count"
+
+
+class _TrainingRangeClipper(OneToOneFeatureMixin, TransformerMixin, BaseEstimator):
+    """Bound each imputed descriptor to the range learned on this fit's training rows."""
+
+    def fit(self, X, y=None):
+        values = validate_data(self, X)
+        self.data_min_ = values.min(axis=0)
+        self.data_max_ = values.max(axis=0)
+        return self
+
+    def transform(self, X):
+        check_is_fitted(self)
+        return np.clip(validate_data(self, X, reset=False), self.data_min_, self.data_max_)
+
+
+def clipping_summary(frame: pd.DataFrame) -> dict[str, int]:
+    """Count affected molecules and individual descriptor values in these predictions."""
+    if CLIPPED_FEATURE_COUNT not in frame:
+        return {}
+    counts = frame[CLIPPED_FEATURE_COUNT]
+    return {"n_rows_clipped": int(counts.gt(0).sum()), "n_values_clipped": int(counts.sum())}
 
 
 def _pipeline(run: SklearnRunRequest, classification: bool) -> Pipeline:
@@ -82,6 +107,8 @@ def _pipeline(run: SklearnRunRequest, classification: bool) -> Pipeline:
 
     # A descriptor with no observed training values cannot contribute at inference.
     steps = [("imputer", SimpleImputer(strategy="median"))]
+    if run.clip_to_training_range:
+        steps.append(("clipper", _TrainingRangeClipper()))
     if run.estimator in SCALED_ESTIMATORS:
         steps.append(("scaler", StandardScaler()))
     steps.append(("estimator", estimator))
@@ -96,6 +123,12 @@ def _feature_names(data: pd.DataFrame, run: SklearnRunRequest) -> list[str]:
         if requested is not None
         else [c for c in data.select_dtypes(include="number").columns if c not in excluded]
     )
+    if run.clip_to_training_range and (
+        CLIPPED_FEATURE_COUNT in columns or CLIPPED_FEATURE_COUNT in run.target_columns
+    ):
+        raise InvalidPredictionInputError(
+            f"{CLIPPED_FEATURE_COUNT} is reserved for clipping counts."
+        )
     if not columns or len(columns) != len(set(columns)) or excluded.intersection(columns):
         raise InvalidPredictionInputError(
             "Provide unique numeric features separate from the target, SMILES and row ID."
@@ -150,6 +183,14 @@ def _predictions(artifact: dict[str, Any], inputs: pd.DataFrame) -> pd.DataFrame
     features = _features(inputs, artifact["feature_columns"])
     model = artifact["model"]
     target = artifact["target_columns"][0]
+    clipper = model.named_steps.get("clipper")
+    if clipper is not None:
+        # Count changes on the retained columns after imputation. Keep per-batch
+        # diagnostics out of the fitted object so concurrent calls stay independent.
+        imputed = model["imputer"].transform(features)
+        features = clipper.transform(imputed)
+        counts = np.count_nonzero(features != imputed, axis=1)
+        model = model[2:]
     values = model.predict(features)
     if is_classification_task(artifact["task_type"]):
         predicted = build_classification_prediction_frame(
@@ -160,6 +201,8 @@ def _predictions(artifact: dict[str, Any], inputs: pd.DataFrame) -> pd.DataFrame
         )
     else:
         predicted = pd.DataFrame({"prediction": np.asarray(values, dtype=float), target: values})
+    if clipper is not None:
+        predicted[CLIPPED_FEATURE_COUNT] = counts
     if ROW_ID in inputs:
         predicted.insert(0, ROW_ID, inputs[ROW_ID].to_numpy())
     return predicted
@@ -271,12 +314,15 @@ class SklearnBackend(PredictionBackend):
         output = _predictions(artifact, inputs)
         with S3.open(preds_path, "w") as handle:
             output.to_csv(handle, index=False)
-        return {
+        result = {
             "preds_path": preds_path,
             "rows": len(output),
             "estimator": artifact["estimator"],
             "feature_columns": artifact["feature_columns"],
         }
+        if artifact.get("clip_to_training_range"):
+            result["feature_clipping"] = clipping_summary(output)
+        return result
 
     def train_model(self, request: SklearnRunRequest) -> dict[str, Any]:
         run = SklearnRunRequest.model_validate(request)
@@ -335,6 +381,7 @@ class SklearnBackend(PredictionBackend):
             "estimator": run.estimator,
             "model": model,
             "scaled": run.estimator in SCALED_ESTIMATORS,
+            "clip_to_training_range": run.clip_to_training_range,
             "task_type": run.task_type,
             "feature_columns": columns,
             "target_columns": [target],
@@ -426,6 +473,7 @@ class SklearnBackend(PredictionBackend):
             "estimator_parameters": model["estimator"].get_params(deep=False),
             "feature_imputation": "training_median",
             "feature_scaling": "standard_scaler" if artifact["scaled"] else "none",
+            "clip_to_training_range": run.clip_to_training_range,
             "feature_columns": columns,
             "feature_count": len(columns),
             "target_column": target,
@@ -453,6 +501,10 @@ class SklearnBackend(PredictionBackend):
             "completed_at": ended.isoformat(),
             "duration_seconds": (ended - started).total_seconds(),
         }
+        if run.clip_to_training_range:
+            result["feature_clipping"] = {
+                role: clipping_summary(frame) for role, frame in frames.items()
+            }
         if run.persist_artifacts:
             write_training_summary(Path(paths["summary_path"]), result)
         if run.return_prediction_frames:

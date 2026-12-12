@@ -90,6 +90,10 @@ three inner folds, and five candidate settings use **80 fits per estimator and r
 The [validation and budget guide](docs/modeling-protocol.md#choose-validation-for-the-question-and-fit-budget)
 compares the cost and scientific purpose of each strategy.
 
+Nested benchmarks can also evaluate a fixed ensemble using the members’
+held-out predictions. See the [scikit-learn example](docs/modeling-protocol.md#train-and-compare-scikit-learn-models)
+for equal-weight voting and optional training-range clipping of descriptors.
+
 ### Scientific analysis
 
 Depending on the model, task, and available data, Qsaria can produce:

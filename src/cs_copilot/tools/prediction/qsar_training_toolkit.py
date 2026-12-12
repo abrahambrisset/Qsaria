@@ -305,6 +305,7 @@ def _compact_split_result_for_response(split_result: Dict[str, Any]) -> Dict[str
             "strategy",
             "strategy_family",
             "backend_split_type",
+            "feature_clipping",
             "seed",
             "model_path",
             "best_model_path",
@@ -549,6 +550,8 @@ def _compact_training_tool_result(result: Dict[str, Any]) -> Dict[str, Any]:
         "validation_aggregation",
         "nested_cv",
         "n_fits",
+        "clip_to_training_range",
+        "feature_clipping",
         "evaluation_only",
         "final_refit",
         "training_profile",
@@ -1409,6 +1412,8 @@ class QSARTrainingToolkit(Toolkit):
                         "absolute_error_tolerance",
                         "scorecard_presentation",
                         "estimator",
+                        "clip_to_training_range",
+                        "feature_clipping",
                     )
                     if k in result
                 },
@@ -1446,6 +1451,9 @@ class QSARTrainingToolkit(Toolkit):
             "inference_profile": {
                 "representation_name": result.get("representation_name"),
                 **({"estimator": result["estimator"]} if backend_name == "sklearn" else {}),
+                **(
+                    {"clip_to_training_range": True} if result.get("clip_to_training_range") else {}
+                ),
                 "task_kind": result.get("task_kind"),
                 "class_labels": result.get("class_labels") or [],
                 "class_count": result.get("class_count"),
@@ -1858,6 +1866,10 @@ class QSARTrainingToolkit(Toolkit):
             result["backend_name"] = normalized_backend
             if normalized_backend == "sklearn":
                 result["estimator"] = request.backend.estimator
+                if request.backend.clip_to_training_range:
+                    result["clip_to_training_range"] = True
+                    if nested_cv:
+                        result["feature_clipping"] = result["nested_cv"]["feature_clipping"]
             result["representation_name"] = resolved_representation
             result["candidate_train_csv"] = working_train_csv
             result["feature_columns"] = list(normalized_feature_columns or [])

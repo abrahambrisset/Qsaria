@@ -165,3 +165,64 @@ def test_sklearn_remains_opt_in_and_run_request_uses_discriminated_union():
     )
     assert isinstance(built, SklearnRunRequest)
     assert TypeAdapter(BackendRunRequest).validate_python(built.model_dump()) == built
+
+
+def test_nested_ensemble_and_clipping_preview_bind_to_the_same_request():
+    from cs_copilot.tools.prediction.protocol_execution import (
+        prepare_protocol_request,
+        preview_modeling_protocol,
+    )
+
+    fields = {
+        "endpoint": "logS",
+        "question": "Estimate solubility for new scaffolds",
+        "task_type": "regression",
+        "unit": "log10(mol/L)",
+        "deployment": "new scaffolds",
+        "validation": {"kind": "nested_cv", "n_outer_folds": 2, "n_inner_folds": 2},
+    }
+    settings = {
+        "backends": ["sklearn", "lightgbm"],
+        "sklearn_estimators": ["random_forest", "svm", "ridge", "dummy"],
+        "sklearn_clip_estimators": ["ridge"],
+        "nested_ensemble_estimators": ["random_forest", "svm"],
+        "nested_search_trials": 2,
+        "include_candidate_variants": False,
+    }
+    plan = preview_modeling_protocol(fields, request=settings, benchmark=True)
+    assert prepare_protocol_request(plan["snapshot"], settings, benchmark=True) == plan["request"]
+    assert plan["budget"]["campaign_estimated_fits"] == 46
+    costs = {row["candidate_id"]: row for row in plan["budget"]["candidate_budgets"]}
+    assert costs["sklearn_ridge_rdkit_all"]["clip_to_training_range"] is True
+    assert not costs["sklearn_svm_rdkit_all"].get("clip_to_training_range")
+    assert costs["sklearn_ensemble_rdkit_all"]["member_ids"] == [
+        "sklearn_random_forest_rdkit_all",
+        "sklearn_svm_rdkit_all",
+    ]
+    assert costs["sklearn_ensemble_rdkit_all"]["estimated_fits"] == 0
+    assert "0 additional fits" in plan["preview"]
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"nested_ensemble_estimators": ["svm"]},
+        {"nested_ensemble_estimators": ["svm", "svm"]},
+        {"nested_ensemble_estimators": ["svm", "ridge"]},
+        {"sklearn_clip_estimators": ["random_forest"]},
+        {"sklearn_clip_estimators": ["ridge"]},
+        {"sklearn_clip_estimators": ["svm", "svm"]},
+        {"sklearn_clip_estimators": ["svm"], "backends": ["lightgbm"]},
+        {"nested_ensemble_estimators": ["random_forest", "svm"], "validation": {"kind": "holdout"}},
+    ],
+)
+def test_unsupported_member_or_clipping_selection_is_rejected(overrides):
+    settings = {
+        "backends": ["sklearn"],
+        "validation": {"kind": "nested_cv"},
+        "target_columns": ["logS"],
+        "task_type": "regression",
+        **overrides,
+    }
+    with pytest.raises(ValidationError):
+        QsariaBenchmarkRequest(**settings)

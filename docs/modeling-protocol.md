@@ -187,11 +187,28 @@ bind command above.
 
 ```json
 {
-  "backend": {"name": "sklearn", "estimator": "ridge", "alpha": 1.0},
+  "backend": {"name": "sklearn", "estimator": "ridge", "alpha": 1.0, "clip_to_training_range": true},
   "representation": {"kind": "generated", "name": "rdkit_all"},
   "tuning": {"enabled": false}
 }
 ```
+
+### Limit descriptor extrapolation
+
+The example opts into `clip_to_training_range` for Ridge. It defaults to
+`false` and is also available for L2 logistic regression, SVR and SVC. Each fit
+learns the minimum and maximum of each descriptor from its own training rows.
+The pipeline fills in missing values, clips new values to those bounds, then
+standardizes them. It saves the bounds with the estimator for future prediction.
+
+This can limit extreme predictions when a molecular descriptor spans orders
+of magnitude. It also maps distinct values beyond a boundary to the same
+value. Check the `prediction_clipped_feature_count` column and the number of
+affected molecules in the report. Choose this option before evaluating on
+held-out molecules. If the decision follows an inspection of test errors, treat
+the comparison as exploratory and confirm it on independent data.
+
+### Evaluate a fixed ensemble on shared folds
 
 For a nested comparison on the same scaffold folds, save this as `campaign.json`.
 It requests one representation, two search trials for each tunable model and a
@@ -204,6 +221,8 @@ calibration affect runtime within a fit.
 {
   "backends": ["lightgbm", "sklearn"],
   "sklearn_estimators": ["random_forest", "svm", "ridge", "dummy"],
+  "sklearn_clip_estimators": ["ridge"],
+  "nested_ensemble_estimators": ["random_forest", "svm"],
   "include_candidate_variants": false,
   "nested_search_trials": 2
 }
@@ -218,12 +237,24 @@ Set `validation.n_outer_folds` and `validation.n_inner_folds` in the study
 before resolving the snapshot. Including `sklearn` with no estimator list
 compares random forest and SVM. Add `ridge` or `dummy` to include them.
 
+Here `sklearn_clip_estimators` applies the bounds only to Ridge.
+`nested_ensemble_estimators` requests an extra row in the benchmark for each
+representation. Choose at least two distinct members from `sklearn_estimators`.
+Qsaria matches the held-out rows and fold assignments, then averages the
+predictions with equal weights. For classification, it averages probabilities
+for each class and selects the most probable class. The ensemble reuses
+the member predictions for **zero additional fits**. The report includes
+per-fold scores, pooled scores, the member IDs and a prediction file. Omitting
+both lists runs the individual models with their default preprocessing.
+
 To deploy a consensus, train the selected members and persist each in the
 catalog. Pass their returned IDs as `model_ids`, with the same `target` and
 `task_type`, to `qsaria_ensemble_create_ensemble_from_catalog`. Regression
 accepts `median` (default) or `mean`. Classification accepts `majority_vote`
 (default) or `soft_vote`. Soft voting averages member probabilities by class
-label and predicts the class with the highest average. Evaluate the ensemble
+label and predicts the class with the highest average. To match the nested
+ensemble, set `aggregation_strategy` to `mean` or `soft_vote` explicitly.
+Evaluate the ensemble
 on a labeled dataset to measure whether combining members improves prediction.
 
 ## Use a personal or lab practice

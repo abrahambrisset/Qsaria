@@ -198,9 +198,12 @@ def training_budget(request: QsariaTrainingRequest) -> dict[str, Any]:
         pinned = request.backend.model_dump(exclude_unset=True, exclude_none=True)
         if any(parameter not in pinned for parameter in parameters):
             candidates = request.tuning.n_trials
-    return estimate_validation_budget(
+    estimate = estimate_validation_budget(
         request.validation, candidate_count=candidates, backend_name=request.backend.name
     )
+    if isinstance(request.backend, SklearnConfig) and request.backend.clip_to_training_range:
+        estimate["assumptions"] += " Each fit bounds new features to its own training range."
+    return estimate
 
 
 def render_validation_budget(estimate: Mapping[str, Any]) -> str:
@@ -209,13 +212,18 @@ def render_validation_budget(estimate: Mapping[str, Any]) -> str:
         rows = estimate["candidate_budgets"]
         lines = [
             f"Planned campaign budget across {len(rows)} candidates is {estimate['campaign_estimated_fits']} fits.",
-            *(
-                f"{row['candidate_id']}: {row['estimated_fits']} fits ({row['formula']}, C = {row['candidate_count']})."
-                for row in rows
-            ),
-            estimate["assumptions"],
-            estimate["guidance"],
         ]
+        for row in rows:
+            if row.get("member_ids"):
+                lines.append(
+                    f"{row['candidate_id']}: 0 additional fits. "
+                    f"{row['aggregation_strategy']} reuses outer-fold predictions from {', '.join(row['member_ids'])}."
+                )
+            else:
+                lines.append(
+                    f"{row['candidate_id']}: {row['estimated_fits']} fits ({row['formula']}, C = {row['candidate_count']})."
+                )
+        lines.extend([estimate["assumptions"], estimate["guidance"]])
         return "\n".join(lines)
     count = estimate["candidate_count"]
     total = estimate["estimated_fits"]

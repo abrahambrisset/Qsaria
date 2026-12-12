@@ -211,6 +211,7 @@ def test_expand_and_train_sklearn_candidates_keeps_estimator_and_representation(
         task_type=task,
         target_columns=["Y"],
         requested_backends=["sklearn"],
+        sklearn_clip_estimators=["svm"],
         include_candidate_variants=True,
         requested_tabicl_variants=None,
         training_profile="balanced",
@@ -238,6 +239,7 @@ def test_expand_and_train_sklearn_candidates_keeps_estimator_and_representation(
         for rep in ("rdkit_all", "morgan_only", "morgan_count_only")
     }
     assert all(r.validation == validation and r.tuning.objective.subset == "all" for r in captured)
+    assert all(r.backend.clip_to_training_range == (r.backend.estimator == "svm") for r in captured)
 
 
 @pytest.mark.parametrize("omit_score", [False, True])

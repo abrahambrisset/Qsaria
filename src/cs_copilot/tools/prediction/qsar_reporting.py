@@ -1447,6 +1447,13 @@ def build_training_reporting_handoff(result: Mapping[str, Any]) -> Dict[str, Any
     ]
     if result.get("estimator"):
         protocol_lines.append(f"- Estimateur: `{result['estimator']}`")
+    if result.get("clip_to_training_range"):
+        protocol_lines.append("- Feature bounds use the training minimum and maximum for each fit.")
+        for subset, counts in (result.get("feature_clipping") or {}).items():
+            protocol_lines.append(
+                f"- {subset}: clipped {counts['n_values_clipped']} descriptor values "
+                f"across {counts['n_rows_clipped']} rows."
+            )
     if any(
         result.get(key) is not None
         for key in ("effective_train_count", "validation_count", "test_count")
@@ -1539,6 +1546,11 @@ def build_training_reporting_handoff(result: Mapping[str, Any]) -> Dict[str, Any
         report_facts["training_protocol"]["fit_budget"] = _json_safe(fit_budget)
     if result.get("n_fits") is not None:
         report_facts["training_protocol"]["n_fits"] = result["n_fits"]
+    if result.get("clip_to_training_range"):
+        report_facts["training_protocol"]["clip_to_training_range"] = True
+        report_facts["training_protocol"]["feature_clipping"] = _json_safe(
+            result.get("feature_clipping", {})
+        )
     if nested:
         report_facts["validation_studies"]["nested_cv"] = _json_safe(nested)
         for key in ("fold_manifest_path", "outer_fold_metrics_path", "outer_oof_predictions_path"):
@@ -1633,6 +1645,8 @@ def build_external_evaluation_reporting_handoff(result: Mapping[str, Any]) -> Di
             },
         }
     )
+    if result.get("feature_clipping"):
+        report_facts["evaluation"]["feature_clipping"] = _json_safe(result["feature_clipping"])
     cards = _protocol_scorecards(result, external=True)
     if cards:
         report_facts["scorecards"] = cards

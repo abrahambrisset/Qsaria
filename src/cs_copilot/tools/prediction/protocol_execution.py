@@ -91,6 +91,7 @@ def _benchmark_budget(request: QsariaBenchmarkRequest) -> dict:
     from .hyperparameter_tuning import describe_backend_hyperparameters
     from .tabular_representations import (
         sklearn_benchmark_candidates,
+        sklearn_nested_ensembles,
         tabular_candidates_for_backend,
     )
     from .validation_budget import estimate_validation_budget
@@ -111,6 +112,7 @@ def _benchmark_budget(request: QsariaBenchmarkRequest) -> dict:
                 sklearn_benchmark_candidates(
                     request.sklearn_estimators,
                     include_candidate_variants=request.include_candidate_variants,
+                    clip_estimators=request.sklearn_clip_estimators,
                 )
             )
         elif backend == "lightgbm" or (backend == "tabicl" and not nested):
@@ -153,6 +155,21 @@ def _benchmark_budget(request: QsariaBenchmarkRequest) -> dict:
                 ),
             }
         )
+    for ensemble in sklearn_nested_ensembles(
+        request.nested_ensemble_estimators,
+        include_candidate_variants=request.include_candidate_variants,
+    ):
+        rows.append(
+            {
+                **ensemble,
+                "candidate_count": 0,
+                "estimated_fits": 0,
+                "formula": "reuse outer-fold predictions",
+                "aggregation_strategy": (
+                    "mean" if request.task_type == "regression" else "soft_vote"
+                ),
+            }
+        )
     if include_sklearn:
         # A mixed campaign may evaluate a fixed baseline beside tuned candidates.
         # Expose a single per-candidate estimate only when all candidates share it.
@@ -171,6 +188,12 @@ def _benchmark_budget(request: QsariaBenchmarkRequest) -> dict:
             "Counts the planned model fits assuming each requested backend is available. "
             "Random forest trees and SVC probability calibration add work within a pipeline fit."
         )
+        if request.sklearn_clip_estimators:
+            budget["assumptions"] += (
+                " Training-range clipping applies to "
+                + ", ".join(request.sklearn_clip_estimators)
+                + " within each fit."
+            )
         if not nested and len(request.backends) > 1:
             budget["assumptions"] += (
                 " Legacy backend counts are core fit equivalents. Backend-specific refits, "

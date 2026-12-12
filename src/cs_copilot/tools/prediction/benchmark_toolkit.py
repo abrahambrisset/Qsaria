@@ -23,6 +23,7 @@ from cs_copilot.storage import S3
 
 from .backend_capabilities import BACKEND_CAPABILITIES
 from .model_registry_toolkit import ModelRegistryToolkit
+from .nested_cv import evaluate_nested_ensemble
 from .qsar_contracts import (
     DEFAULT_NESTED_SEARCH_TRIALS,
     ChempropConfig,
@@ -56,12 +57,14 @@ from .tabicl_toolkit import _clean_split_source_target_for_task
 from .tabular_representations import (
     get_tabular_representation,
     sklearn_benchmark_candidates,
+    sklearn_nested_ensembles,
     tabular_candidates_for_backend,
 )
 from .training_orchestration import (
     compute_classification_metrics,
     compute_regression_metrics,
     label_key,
+    resolve_class_labels,
 )
 from .validation_budget import estimate_validation_budget
 
@@ -238,13 +241,13 @@ _NESTED_SELECTION_WARNING = (
 
 def _nested_outer_score(
     nested: Dict[str, Any], *, observations: pd.Series, metric: str, task_type: str, folds: int
-) -> tuple[float, str]:
+) -> tuple[float, str, pd.DataFrame]:
     """Verify source-row coverage and reconstruct the pooled primary score from the outer OOF file."""
     path = nested.get("outer_oof_predictions_path")
     if not path:
         raise ValueError("The outer out-of-fold prediction file is missing.")
     with S3.open(str(path), "r") as handle:
-        oof = pd.read_csv(handle, usecols=["source_row_index", "outer_fold", "y_true", "y_pred"])
+        oof = pd.read_csv(handle)
     oof = oof.sort_values("source_row_index").reset_index(drop=True)
     size = len(observations)
     if (
@@ -268,7 +271,9 @@ def _nested_outer_score(
         scores = compute_regression_metrics(observations, oof["y_pred"])
     else:
         matches = observations.map(label_key).equals(oof["y_true"].map(label_key))
-        scores = compute_classification_metrics(observations, oof["y_pred"])
+        scores = compute_classification_metrics(
+            observations, oof["y_pred"], class_labels=resolve_class_labels(observations)
+        )
     if not matches:
         raise ValueError("Outer observations differ from their source dataset rows.")
     summary = nested.get("outer_oof_metrics") or {}
@@ -286,7 +291,7 @@ def _nested_outer_score(
     # Source IDs are consecutive and already sorted; the vector associates each
     # original row with its holdout fold and is invariant to OOF file ordering.
     assignment = hashlib.sha256(json.dumps(oof["outer_fold"].tolist()).encode()).hexdigest()
-    return measured, assignment
+    return measured, assignment, oof
 
 
 def _write_nested_benchmark_artifacts(result: Dict[str, Any]) -> None:
@@ -308,11 +313,19 @@ def _write_nested_benchmark_artifacts(result: Dict[str, Any]) -> None:
             "n_rows",
             "planned_fits",
             "n_fits",
+            "clip_to_training_range",
+            "n_rows_clipped",
+            "n_values_clipped",
+            "aggregation_strategy",
+            "member_ids",
+            "member_fits_reused",
             "train_time_s",
             "outer_fold_assignment_digest",
             "reason",
         ],
     )
+    if table["member_ids"].notna().any():
+        table["member_ids"] = table["member_ids"].map(json.dumps, na_action="ignore")
     table.to_csv(result["leaderboard_path"], index=False)
     display = table[
         ["candidate_id", "status", "selection_score", "n_rows", "planned_fits", "n_fits"]
@@ -352,6 +365,17 @@ def _write_nested_benchmark_artifacts(result: Dict[str, Any]) -> None:
     if warning:
         lines += ["", warning]
     for row in rows:
+        if row.get("n_rows_clipped") is not None:
+            lines.append(
+                f"- {row['candidate_id']} clipped {row['n_values_clipped']} descriptor values "
+                f"across {row['n_rows_clipped']} held-out rows using each fold's training bounds."
+            )
+        if row.get("member_ids") and row["status"] == "evaluated":
+            lines.append(
+                f"- {row['candidate_id']} uses {row['aggregation_strategy']} over "
+                f"{', '.join(row['member_ids'])}. It reuses {row['member_fits_reused']} member fits "
+                "with equal weights and requires zero additional fits."
+            )
         if row.get("reason"):
             lines.append(f"- {row['candidate_id']} ({row['status']}): {row['reason']}")
     for item in result["excluded_backends"]:
@@ -578,6 +602,7 @@ class BenchmarkToolkit(Toolkit):
         requested_tabicl_variants: Optional[List[str]],
         training_profile: str,
         sklearn_estimators: Optional[List[str]] = None,
+        sklearn_clip_estimators: Optional[List[str]] = None,
     ) -> List[Dict[str, Any]]:
         backends = self._resolve_backends(
             task_type=task_type,
@@ -605,6 +630,7 @@ class BenchmarkToolkit(Toolkit):
                 sklearn_benchmark_candidates(
                     sklearn_estimators or ["random_forest", "svm"],
                     include_candidate_variants=include_candidate_variants,
+                    clip_estimators=sklearn_clip_estimators,
                 )
             )
         if "tabicl" in backends:
@@ -636,7 +662,10 @@ class BenchmarkToolkit(Toolkit):
     ) -> Dict[str, Any]:
         backend_name = candidate["backend_name"]
         if backend_name == "sklearn":
-            backend = SklearnConfig(estimator=candidate["estimator"])
+            backend = SklearnConfig(
+                estimator=candidate["estimator"],
+                clip_to_training_range=candidate.get("clip_to_training_range", False),
+            )
         else:
             backend = {
                 "chemprop": ChempropConfig,
@@ -897,6 +926,11 @@ class BenchmarkToolkit(Toolkit):
             "feature_cache_hits": (result.get("feature_preparation") or {}).get("cache_hits"),
             "feature_cache_misses": (result.get("feature_preparation") or {}).get("cache_misses"),
         }
+        if candidate.get("clip_to_training_range"):
+            row["clip_to_training_range"] = True
+            for role, counts in result.get("feature_clipping", {}).items():
+                row[f"{role}_rows_clipped"] = counts["n_rows_clipped"]
+                row[f"{role}_values_clipped"] = counts["n_values_clipped"]
         return row
 
     def _compact_candidate_result(
@@ -913,6 +947,11 @@ class BenchmarkToolkit(Toolkit):
                 {
                     "strategy_label": split_result.get("strategy_label"),
                     "test_count": split_result.get("test_count"),
+                    **(
+                        {"feature_clipping": split_result["feature_clipping"]}
+                        if split_result.get("feature_clipping")
+                        else {}
+                    ),
                     "metrics": {
                         "r2": _safe_float(metrics.get("r2")),
                         "rmse": _safe_float(metrics.get("rmse")),
@@ -925,7 +964,13 @@ class BenchmarkToolkit(Toolkit):
                 }
             )
         return {
-            **{key: value for key, value in row.items() if key.startswith("selection_")},
+            **{
+                key: value
+                for key, value in row.items()
+                if key.startswith("selection_")
+                or key == "clip_to_training_range"
+                or key.endswith("_clipped")
+            },
             "candidate_id": row.get("candidate_id"),
             **({"estimator": row["estimator"]} if "estimator" in row else {}),
             "model_id": row.get("model_id"),
@@ -1280,6 +1325,7 @@ class BenchmarkToolkit(Toolkit):
                     sklearn_benchmark_candidates(
                         request.sklearn_estimators,
                         include_candidate_variants=request.include_candidate_variants,
+                        clip_estimators=request.sklearn_clip_estimators,
                     )
                 )
                 continue
@@ -1300,6 +1346,12 @@ class BenchmarkToolkit(Toolkit):
                 }
             )
 
+        ensembles = sklearn_nested_ensembles(
+            request.nested_ensemble_estimators,
+            include_candidate_variants=request.include_candidate_variants,
+        )
+        member_ids = {member for ensemble in ensembles for member in ensemble["member_ids"]}
+        verified_members = {}
         rows = []
         if candidates:
             with S3.open(_agent_storage_path(train_csv), "r") as handle:
@@ -1359,6 +1411,10 @@ class BenchmarkToolkit(Toolkit):
                 }
             )
             row["outer_oof_metrics"] = nested.get("outer_oof_metrics") or {}
+            clipping = nested.get("feature_clipping", {}).get("outer_oof", {})
+            if clipping:
+                row["n_rows_clipped"] = clipping.get("n_rows_clipped")
+                row["n_values_clipped"] = clipping.get("n_values_clipped")
             try:
                 if (
                     nested.get("n_outer_folds") != validation.n_outer_folds
@@ -1367,7 +1423,7 @@ class BenchmarkToolkit(Toolkit):
                     raise ValueError(
                         "The recorded inner or outer fold count differs from the requested protocol."
                     )
-                score, digest = _nested_outer_score(
+                score, digest, frame = _nested_outer_score(
                     nested,
                     observations=observations,
                     metric=metric,
@@ -1380,7 +1436,35 @@ class BenchmarkToolkit(Toolkit):
                 row.update(
                     status="evaluated", selection_score=score, outer_fold_assignment_digest=digest
                 )
+                if candidate["candidate_id"] in member_ids:
+                    verified_members[candidate["candidate_id"]] = row, frame
 
+        for ensemble in ensembles:
+            ensemble["aggregation_strategy"] = (
+                "mean" if request.task_type == "regression" else "soft_vote"
+            )
+            row = {
+                **ensemble,
+                "selection_score": None,
+                "outer_fold_assignment_digest": None,
+                "planned_fits": 0,
+                "n_fits": 0,
+            }
+            try:
+                details = evaluate_nested_ensemble(
+                    candidate=ensemble,
+                    verified_members=verified_members,
+                    request=request,
+                    validation=validation,
+                    metric=metric,
+                    folder=root / ensemble["candidate_id"],
+                )
+            except (OSError, ValueError, TypeError, KeyError) as exc:
+                row.update(status="unverified", reason=str(exc))
+            else:
+                row.update(status="evaluated", **details)
+            rows.append(row)
+        candidates.extend(ensembles)
         scored = [row for row in rows if row["status"] == "evaluated"]
         assignments = {row["outer_fold_assignment_digest"] for row in scored}
         winners = []
@@ -1548,6 +1632,7 @@ class BenchmarkToolkit(Toolkit):
             include_candidate_variants=effective_include_candidate_variants,
             requested_tabicl_variants=requested_tabicl_variants,
             sklearn_estimators=request.sklearn_estimators,
+            sklearn_clip_estimators=request.sklearn_clip_estimators,
             training_profile=effective_training_profile,
         )
         if not candidates:

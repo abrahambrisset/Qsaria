@@ -501,6 +501,10 @@ class SklearnConfig(StrictContract):
 
     name: Literal["sklearn"] = "sklearn"
     estimator: SklearnEstimatorName = "random_forest"
+    clip_to_training_range: bool = Field(
+        default=False,
+        description="For Ridge/logistic or SVM, bound each feature to its training minimum and maximum before scaling.",
+    )
     n_estimators: Optional[int] = Field(default=None, ge=1)
     max_depth: Optional[int] = Field(default=None, ge=1)
     min_samples_leaf: Optional[int] = Field(default=None, ge=1)
@@ -523,7 +527,9 @@ class SklearnConfig(StrictContract):
     def validate_for_task(self, task_type: TaskType) -> None:
         """Reject ignored knobs, including task-specific SVC/SVR and ridge options."""
         tunable = sklearn_tuning_parameters(self.estimator, task_type, self.kernel)
-        allowed = {"name", "estimator", *tunable}
+        allowed = {"name", "estimator", "clip_to_training_range", *tunable}
+        if self.clip_to_training_range and self.estimator not in {"svm", "ridge"}:
+            raise ValueError("clip_to_training_range requires the ridge or svm estimator.")
         if self.estimator == "random_forest":
             allowed.add("max_features")
         if self.estimator == "svm":
@@ -926,6 +932,14 @@ class QsariaBenchmarkRequest(StrictContract):
         min_length=1,
         description="Estimator candidates used when sklearn is included in backends.",
     )
+    sklearn_clip_estimators: List[Literal["svm", "ridge"]] = Field(
+        default_factory=list,
+        description="Apply training-range clipping within each fit for these scikit-learn candidates.",
+    )
+    nested_ensemble_estimators: List[SklearnEstimatorName] = Field(
+        default_factory=list,
+        description="Preselect at least two scikit-learn candidates for a mean or soft vote on matching outer folds, per representation.",
+    )
     include_candidate_variants: bool = True
     tabicl_candidate_variants: List[RepresentationName] = Field(default_factory=list)
     validation: ValidationConfig = Field(default_factory=StandardQsarValidation)
@@ -949,6 +963,22 @@ class QsariaBenchmarkRequest(StrictContract):
                 )
         if len(set(self.sklearn_estimators)) != len(self.sklearn_estimators):
             raise ValueError("scikit-learn benchmark estimators must be unique.")
+        for name in ("sklearn_clip_estimators", "nested_ensemble_estimators"):
+            selected = getattr(self, name)
+            if not selected:
+                continue
+            if "sklearn" not in self.backends or not set(selected).issubset(
+                self.sklearn_estimators
+            ):
+                raise ValueError(f"{name} requires sklearn and a subset of sklearn_estimators.")
+            if len(selected) != len(set(selected)):
+                raise ValueError(f"{name} must contain unique estimators.")
+        if self.nested_ensemble_estimators and (
+            self.validation.kind != "nested_cv" or len(self.nested_ensemble_estimators) < 2
+        ):
+            raise ValueError(
+                "nested_ensemble_estimators requires nested_cv and at least two members."
+            )
         if isinstance(self.validation, FullTrainValidation) or (
             isinstance(self.validation, HoldoutValidation) and len(self.validation.split_sizes) == 2
         ):

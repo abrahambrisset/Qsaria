@@ -1,5 +1,6 @@
 """Public estimator round trips and fold-local preprocessing."""
 
+import json
 import pickle
 from pathlib import Path
 
@@ -14,7 +15,12 @@ from cs_copilot.tools.prediction.backend import (
     PredictionTaskSpec,
 )
 from cs_copilot.tools.prediction.prediction_rows import ROW_ID
-from cs_copilot.tools.prediction.sklearn_backend import SklearnBackend, SklearnRunRequest
+from cs_copilot.tools.prediction.sklearn_backend import (
+    CLIPPED_FEATURE_COUNT,
+    SklearnBackend,
+    SklearnRunRequest,
+    clipping_summary,
+)
 
 
 def _input(tmp_path, task):
@@ -70,9 +76,14 @@ def test_train_evaluate_and_reload(tmp_path, estimator, task):
     assert result["metrics"]["validation"]["n"] == 4
     assert result["metrics"]["test"]["n"] == 6
     frame = result["test_prediction_frame"]
+    assert result["clip_to_training_range"] is False
+    assert "feature_clipping" not in result
+    assert CLIPPED_FEATURE_COUNT not in frame
+    assert clipping_summary(frame) == {}
     assert list(frame[ROW_ID]) == list(data[ROW_ID].iloc[24:])
     with Path(result["model_path"]).open("rb") as handle:
         model = pickle.load(handle)["model"]
+    assert "clipper" not in model.named_steps
     # Neither the held-out outliers nor the infinite training value influence the median.
     assert model["imputer"].statistics_[0] == np.median(np.arange(2, 20))
     if estimator in ("ridge", "svm"):
@@ -105,6 +116,78 @@ def test_train_evaluate_and_reload(tmp_path, estimator, task):
             np.testing.assert_allclose(
                 actual["positive_probability"], actual[f"probability_{classes[1]}"]
             )
+
+
+@pytest.mark.parametrize("estimator", ["ridge", "svm"])
+@pytest.mark.parametrize("task", ["regression", "classification", "multiclass_classification"])
+@pytest.mark.filterwarnings("ignore:Skipping features without any observed values:UserWarning")
+def test_saved_pipeline_clips_after_imputation_using_only_training_bounds(
+    tmp_path, estimator, task
+):
+    data, path = _input(tmp_path, task)
+    data["missing_in_training"] = np.nan
+    data.loc[24:, "missing_in_training"] = 1e6
+    data.loc[24:, "descriptor"] = [np.nan, -500, 2, 19, 20, 10000]
+    data.loc[24:, "bit"] = [1, -1, 3, 3, 4, 3]
+    data.to_csv(path, index=False)
+    columns = ["descriptor", "missing_in_training", "bit"]
+    run = _request(
+        tmp_path, path, task, estimator, feature_columns=columns, clip_to_training_range=True
+    )
+    result = SklearnBackend().train_model(run)
+    with Path(result["model_path"]).open("rb") as handle:
+        model = pickle.load(handle)["model"]
+    np.testing.assert_array_equal(model["clipper"].data_min_, [2, 0])
+    np.testing.assert_array_equal(model["clipper"].data_max_, [19, 3])
+    summary = json.loads(Path(result["summary_path"]).read_text())
+    assert summary["clip_to_training_range"] is True
+    assert summary["feature_clipping"] == {
+        "validation": {"n_rows_clipped": 4, "n_values_clipped": 4},
+        "test": {"n_rows_clipped": 3, "n_values_clipped": 5},
+    }
+    held = data.loc[24:, columns]
+    # The test row with an unobserved descriptor receives the training median.
+    # The all-missing training column is dropped by SimpleImputer.
+    expected = np.array([[10.5, 1], [2, 0], [2, 3], [19, 3], [19, 3], [19, 3]])
+    np.testing.assert_allclose(model[:2].transform(held), expected)
+    frame = result["test_prediction_frame"]
+    assert frame[CLIPPED_FEATURE_COUNT].tolist() == [0, 2, 0, 0, 2, 1]
+    if task == "regression":
+        np.testing.assert_allclose(frame["prediction"], model.predict(held))
+    else:
+        probabilities = [f"probability_{label}" for label in result["class_labels"]]
+        np.testing.assert_allclose(frame[probabilities], model.predict_proba(held))
+
+    fresh = tmp_path / "unlabeled.csv"
+    data.iloc[24:][::-1].drop(columns="endpoint").to_csv(fresh, index=False)
+    record = PredictionModelRecord(
+        "trained",
+        "sklearn",
+        result["model_path"],
+        PredictionTaskSpec(task, target_columns=["endpoint"]),
+    )
+    out = str(tmp_path / "predictions.csv")
+    inference = SklearnBackend().predict_from_csv(str(fresh), record, out)
+    assert inference["feature_clipping"] == summary["feature_clipping"]["test"]
+    saved = pd.read_csv(result["test_predictions_path"])[::-1].reset_index(drop=True)
+    pd.testing.assert_frame_equal(pd.read_csv(out), saved.drop(columns=["y_true", "y_pred"]))
+
+
+@pytest.mark.parametrize("column", ["feature_columns", "target_columns"])
+def test_clipping_diagnostic_name_is_reserved(tmp_path, column):
+    data, path = _input(tmp_path, "regression")
+    data[CLIPPED_FEATURE_COUNT] = data["descriptor"]
+    data.to_csv(path, index=False)
+    run = _request(
+        tmp_path,
+        path,
+        "regression",
+        "ridge",
+        clip_to_training_range=True,
+        **{column: [CLIPPED_FEATURE_COUNT]},
+    )
+    with pytest.raises(InvalidPredictionInputError, match="reserved for clipping counts"):
+        SklearnBackend().train_model(run)
 
 
 def test_held_out_labels_do_not_define_classifier_classes(tmp_path):

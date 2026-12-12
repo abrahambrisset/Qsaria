@@ -415,7 +415,7 @@ SPECS: list[QsariaToolSpec] = [
         method="benchmark_qsar_models",
         factory=benchmark_toolkit,
         agent_name="qsaria_training",
-        summary="Run a multi-backend Qsaria benchmark and persist completed candidates.",
+        summary="Compare QSAR models. Nested CV scores held-out predictions and optional scikit-learn ensembles. Deployment fits can be persisted separately.",
         read_only=False,
         output_paths={
             "bundle_dir": "training_bundles",

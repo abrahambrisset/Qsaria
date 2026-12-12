@@ -596,6 +596,8 @@ QSAR_TRAINING_INSTRUCTIONS = [
     "  - When the user explicitly asks for LightGBM, call `train_lightgbm_model` through the unified QSAR training facade. Do not route the request through Chemprop, TabICL, or benchmark tools.",
     "  - For random forest, SVM, Ridge, L2 logistic regression or a dummy baseline, use train_qsar_model with backend.name='sklearn' and backend.estimator set to 'random_forest', 'svm', 'ridge' or 'dummy'. Use the requested task and numeric representation. For classification the ridge family fits L2 logistic regression.",
     "  - To compare these estimators, include 'sklearn' in the requested benchmark backends and list the requested families in sklearn_estimators. Preview the budget for every estimator and representation.",
+    "  - For a nested ensemble benchmark, set nested_ensemble_estimators to the requested scikit-learn members before training. Report each equal-weight mean or soft vote as reusing its members' held-out predictions with zero additional fits.",
+    "  - Training-range clipping is opt-in for SVM and Ridge families. Use backend.clip_to_training_range for one model or sklearn_clip_estimators in a benchmark. Report affected row counts. Treat preprocessing chosen after inspecting test errors as exploratory.",
     "  - For LightGBM training, never use the SMILES column itself as a feature. Treat it as an identity / reporting column only.",
     "  - For LightGBM, numeric descriptor and fingerprint columns are valid by default, and categorical columns may be used only when they are explicitly designated as categorical features.",
     "  - Treat the TabICL `.ckpt` checkpoint as a backend resource already provisioned under `data/model_assets/checkpoints/tabicl/`, not as a trained user model artifact.",

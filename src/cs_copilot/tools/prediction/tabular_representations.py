@@ -146,7 +146,10 @@ def tabular_candidates_for_backend(
 
 
 def sklearn_benchmark_candidates(
-    estimators: List[str], *, include_candidate_variants: bool
+    estimators: List[str],
+    *,
+    include_candidate_variants: bool,
+    clip_estimators: Optional[List[str]] = None,
 ) -> List[Dict[str, Any]]:
     """Cross the requested estimators with the campaign's tabular representations."""
     representations = tabular_candidates_for_backend(
@@ -157,11 +160,35 @@ def sklearn_benchmark_candidates(
         {
             **row,
             "estimator": estimator,
+            **({"clip_to_training_range": True} if estimator in (clip_estimators or []) else {}),
             "candidate_id": tabular_candidate_id(
                 f"sklearn_{estimator}", row["representation_name"]
             ),
         }
         for estimator in estimators
+        for row in representations
+    ]
+
+
+def sklearn_nested_ensembles(
+    estimators: List[str], *, include_candidate_variants: bool
+) -> List[Dict[str, Any]]:
+    """Keep the requested ensemble membership fixed across representations and folds."""
+    if not estimators:
+        return []
+    representations = tabular_candidates_for_backend(
+        "sklearn_ensemble",
+        single_default_protocol=None if include_candidate_variants else "standard_qsar",
+    )
+    return [
+        {
+            **row,
+            "backend_name": "ensemble",
+            "member_ids": [
+                tabular_candidate_id(f"sklearn_{estimator}", row["representation_name"])
+                for estimator in estimators
+            ],
+        }
         for row in representations
     ]
 

@@ -356,6 +356,7 @@ def _write_report(
     ad_summary: Mapping[str, Any],
     artifacts: Mapping[str, Any],
     presentation: Mapping[str, Any],
+    feature_clipping: Mapping[str, int] | None = None,
 ) -> None:
     def metric_summary(values: Mapping[str, Any]) -> str:
         if not values:
@@ -393,6 +394,14 @@ def _write_report(
         f"- Predictions file: `{artifacts.get('predictions')}`",
         "",
     ]
+    if feature_clipping:
+        lines.extend(
+            [
+                f"Training bounds limited {feature_clipping['n_values_clipped']} descriptor values "
+                f"across {feature_clipping['n_rows_clipped']} rows.",
+                "",
+            ]
+        )
     summaries = metrics.get("target_metrics") or {"": metrics}
     for target_label, target_values in summaries.items():
         if target_label:
@@ -604,7 +613,7 @@ def evaluate_model_on_external_dataset(
     prepared.to_csv(evaluation_input, index=False)
 
     predictions_path = eval_dir / "predictions.csv"
-    backend.predict_from_csv(
+    prediction_result = backend.predict_from_csv(
         input_csv=str(evaluation_input),
         model_record=record,
         preds_path=str(predictions_path),
@@ -752,6 +761,8 @@ def evaluate_model_on_external_dataset(
         "artifacts": artifacts,
         "created_at": created_at.isoformat(),
     }
+    if prediction_result and prediction_result.get("feature_clipping"):
+        summary["feature_clipping"] = prediction_result["feature_clipping"]
     _write_json(
         eval_dir / "metrics.json",
         {
@@ -774,6 +785,7 @@ def evaluate_model_on_external_dataset(
         ad_summary=ad_result.get("summary") or {},
         artifacts=artifacts,
         presentation=scorecard_presentation or {},
+        feature_clipping=summary.get("feature_clipping"),
     )
 
     metadata = json.loads(metadata_path.read_text())

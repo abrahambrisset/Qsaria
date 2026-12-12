@@ -161,7 +161,8 @@ def test_nested_preview_and_request_replay_match_worker_settings(tmp_path):
         assert arguments["request"] == preview["request"]
 
 
-def test_sklearn_ridge_runs_through_the_protocol_training_tool(tmp_path, monkeypatch):
+@pytest.mark.parametrize("clip", [False, True])
+def test_sklearn_ridge_runs_through_the_protocol_training_tool(tmp_path, monkeypatch, clip):
     from pathlib import Path
     from zipfile import ZipFile
 
@@ -178,7 +179,12 @@ def test_sklearn_ridge_runs_through_the_protocol_training_tool(tmp_path, monkeyp
     preview = facade.preview_protocol(
         fields,
         request={
-            "backend": {"name": "sklearn", "estimator": "ridge", "alpha": 1.0},
+            "backend": {
+                "name": "sklearn",
+                "estimator": "ridge",
+                "alpha": 1.0,
+                "clip_to_training_range": clip,
+            },
             "representation": {"kind": "precomputed", "feature_columns": ["descriptor"]},
             "tuning": {"enabled": False},
         },
@@ -203,5 +209,13 @@ def test_sklearn_ridge_runs_through_the_protocol_training_tool(tmp_path, monkeyp
     assert Path(registry["model_path"]).is_file()
     assert "test interne" in run["reporting_handoff"]["evaluation_metrics_markdown"]
     assert run["reporting_handoff"]["report_facts"]["training_protocol"]["estimator"] == "ridge"
+    if clip:
+        assert registry["inference_profile"]["clip_to_training_range"]
+        assert registry["training_data_summary"]["feature_clipping"] == run["feature_clipping"]
+        assert set(run["feature_clipping"]) == {"validation", "test"}
+        assert (
+            run["reporting_handoff"]["report_facts"]["training_protocol"]["feature_clipping"]
+            == run["feature_clipping"]
+        )
     with ZipFile(run["training_bundle"]) as bundle:
         assert any(member.endswith(".pkl") for member in bundle.namelist())

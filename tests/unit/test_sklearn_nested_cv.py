@@ -87,3 +87,58 @@ def test_sklearn_nested_tuning_keeps_outer_predictions_and_reproducible_scores(
         assert details["outer_oof_metrics"]["rmse"] == pytest.approx(
             root_mean_squared_error(labels, oof["y_pred"])
         )
+
+
+def test_clipping_bounds_and_counts_are_local_to_each_outer_training_partition(tmp_path):
+    from sklearn.linear_model import Ridge
+    from sklearn.preprocessing import StandardScaler
+
+    x = np.arange(32, dtype=float)
+    y = x * 0.14
+    x[-1] = 1e10
+    source = tmp_path / "source.csv"
+    pd.DataFrame({"x": x, "y": y}).to_csv(source, index=False)
+    request = QsariaTrainingRequest(
+        task_type="regression",
+        target_columns=["y"],
+        representation={"kind": "precomputed", "feature_columns": ["x"]},
+        backend={
+            "name": "sklearn",
+            "estimator": "ridge",
+            "clip_to_training_range": True,
+            "alpha": 1.0,
+        },
+        validation={
+            "kind": "nested_cv",
+            "n_outer_folds": 2,
+            "n_inner_folds": 2,
+            "split_family": "random",
+            "seed": 1,
+        },
+    )
+    nested = run_nested_cv(
+        train_csv=str(source),
+        request=request,
+        output_dir=str(tmp_path / "run"),
+        feature_columns=["x"],
+    )["nested_cv"]
+    oof = pd.read_csv(nested["outer_oof_predictions_path"]).set_index("source_row_index")
+    manifest = json.loads(Path(nested["fold_manifest_path"]).read_text())
+    affected = 0
+    for partition in manifest["folds"]:
+        train, test = partition["train"], partition["test"]
+        train_x = x[train, None]
+        scaler = StandardScaler().fit(train_x)
+        model = Ridge().fit(scaler.transform(train_x), y[train])
+        bounded = x[test].clip(train_x.min(), train_x.max())
+        expected = model.predict(scaler.transform(bounded[:, None]))
+        np.testing.assert_allclose(oof.loc[test, "y_pred"], expected)
+        counts = (bounded != x[test]).astype(int)
+        np.testing.assert_array_equal(oof.loc[test, "prediction_clipped_feature_count"], counts)
+        affected += int(counts.sum())
+    assert affected > 0
+    assert (
+        manifest["feature_clipping"]
+        == nested["feature_clipping"]
+        == {"outer_oof": {"n_rows_clipped": affected, "n_values_clipped": affected}}
+    )

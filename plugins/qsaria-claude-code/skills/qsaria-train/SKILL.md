@@ -70,7 +70,12 @@ For a scikit-learn request, call `qsaria_training_train_qsar_model` with
 `backend.name="sklearn"` and the requested `backend.estimator` from
 `random_forest`, `svm`, `ridge`, or `dummy`. The `ridge` family uses Ridge
 regression or L2 logistic classification. In a benchmark, include `sklearn` in
-`backends` and specify the desired `sklearn_estimators`.
+`backends` and specify the desired `sklearn_estimators`. For a requested nested
+ensemble, preselect the members in `nested_ensemble_estimators` and report the
+equal-weight mean or soft vote as reusing their held-out predictions. Apply
+training-range clipping to Ridge or SVM only when requested through
+`backend.clip_to_training_range` or the benchmark's `sklearn_clip_estimators`.
+Report affected row counts when clipping is active.
 
 For an evaluation-only nested CV run, hand the outer out-of-fold metrics,
 predictions, and fold manifest directly to Report. Registry handles a later

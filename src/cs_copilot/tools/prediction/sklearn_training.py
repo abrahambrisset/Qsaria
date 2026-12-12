@@ -81,6 +81,8 @@ def _select(
                     diagnostics=diagnostics,
                     predictions_path=str(predictions_path),
                 )
+                if request.backend.clip_to_training_range:
+                    best["feature_clipping"] = result["feature_clipping"]["validation"]
             return {"objective": score, "metrics": {"all": metrics}, "diagnostics": diagnostics}
 
         if search:
@@ -169,6 +171,8 @@ def _fit_split(
         final["selection_validation"] = validation
         final["validation_predictions_path"] = validation["predictions_path"]
         final["metrics"]["validation"] = validation["metrics"]["all"]
+        if "feature_clipping" in validation:
+            final["feature_clipping"]["validation"] = validation["feature_clipping"]
     write_training_summary(Path(final["summary_path"]), final)
     return final
 
