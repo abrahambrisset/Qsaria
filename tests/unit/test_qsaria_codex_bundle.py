@@ -54,7 +54,7 @@ def test_mcp_launcher_is_isolated_and_bounded() -> None:
     assert "worker.py" not in serialized
 
 
-def test_profile_contract_contains_46_tools() -> None:
+def test_profile_contract_contains_48_synchronous_tools() -> None:
     contract = json.loads(
         (PLUGIN_ROOT / "contracts" / "agent-tools.json").read_text(encoding="utf-8")
     )
@@ -64,9 +64,21 @@ def test_profile_contract_contains_46_tools() -> None:
             "qsaria_create_experiment",
             "qsaria_list_experiments",
             "qsaria_complete_experiment",
+            "qsaria_preview_protocol",
+            "qsaria_search_protocol_papers",
         }
     )
-    assert len(tools) == 46
+    assert len(tools) == 48
+
+
+def test_preflight_inventory_matches_the_installed_profile(monkeypatch) -> None:
+    from cs_copilot.mcp.tools_registry import all_specs
+
+    monkeypatch.syspath_prepend(str(SCRIPTS_ROOT))
+    from preflight import _expected_tools
+
+    contract = json.loads((PLUGIN_ROOT / "contracts" / "agent-tools.json").read_text())
+    assert _expected_tools(contract) == {spec.mcp_name for spec in all_specs("qsaria")}
 
 
 def test_report_handoff_schema_matches_single_mission_runtime_policy() -> None:

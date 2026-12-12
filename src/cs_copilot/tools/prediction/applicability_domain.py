@@ -24,10 +24,14 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 from sklearn.ensemble import IsolationForest
 
-from cs_copilot.tools.chemistry.standardize import resolve_smiles_column_name
+from cs_copilot.tools.chemistry.standardize import (
+    resolve_smiles_column_name,
+    standardize_smiles_column,
+)
 from cs_copilot.tools.features.molecular_feature_toolkit import MolecularFeatureToolkit
 
-from .backend import PredictionModelRecord
+from .backend import InvalidPredictionInputError, PredictionModelRecord
+from .prediction_rows import ROW_ID, align_rows
 from .qsar_training_policy import safe_slug
 from .tabular_representations import get_tabular_representation
 
@@ -44,14 +48,16 @@ DEFAULT_MODERN_AD_METHODS = (
 DEFAULT_SIMILARITY_TOP_K_NEIGHBORS = 5
 DEFAULT_SIMILARITY_THRESHOLD_PERCENTILE = 5.0
 SUPPORTED_SIMILARITY_TOP_K_NEIGHBORS = {1, 3, 5}
+ADVANCED_FEATURE_PREFIXES = {"mordred_2d": "mordred_", "chemeleon_frozen": "chemeleon_"}
 SIMILARITY_SUBSPACES = (
     "morgan_binary",
     "morgan_count",
     "rdkit_descriptors",
     "chemprop_embedding",
+    *ADVANCED_FEATURE_PREFIXES,
     "continuous",
 )
-QSAR_ROW_ID_COLUMN = "__qsar_row_id"
+QSAR_ROW_ID_COLUMN = ROW_ID
 AD_COLUMNS = [
     "ad_status",
     "ad_method",
@@ -120,6 +126,9 @@ def feature_kind_for_column(column: str) -> str:
         return "rdkit_descriptor"
     if name.startswith("chemprop_") or name.startswith("embedding_"):
         return "chemprop_embedding"
+    for representation, prefix in ADVANCED_FEATURE_PREFIXES.items():
+        if name.startswith(prefix):
+            return representation
     return "continuous"
 
 
@@ -920,6 +929,10 @@ def _similarity_subspaces(feature_columns: Sequence[str]) -> Dict[str, List[str]
             for column in columns
             if column.startswith("chemprop_") or column.startswith("embedding_")
         ],
+        **{
+            name: [column for column in columns if column.startswith(prefix)]
+            for name, prefix in ADVANCED_FEATURE_PREFIXES.items()
+        },
     }
     groups = {name: cols for name, cols in groups.items() if cols}
     if not groups and columns:
@@ -946,7 +959,7 @@ def _active_subspace_values(
     values = numeric.to_numpy(dtype=float)
     active_columns = [str(column) for column in columns]
     stats: Dict[str, Any] = dict(fit_stats or {})
-    if subspace in {"rdkit_descriptors", "chemprop_embedding", "continuous"}:
+    if _subspace_metric(subspace) == "euclidean":
         if fit_stats:
             mean = np.asarray(fit_stats.get("mean"), dtype=float)
             std = np.asarray(fit_stats.get("std"), dtype=float)
@@ -1350,7 +1363,7 @@ def score_similarity_matrix_domain(
         threshold = float(payload["threshold"].tolist()[0])
         top_k = int(payload["top_k_neighbors"].tolist()[0])
         fit_stats = None
-        if str(subspace) in {"rdkit_descriptors", "chemprop_embedding", "continuous"}:
+        if metric == "euclidean":
             fit_stats = {
                 "feature_names": feature_names,
                 "mean": payload["mean"].tolist(),
@@ -1579,6 +1592,18 @@ def has_modern_applicability_domain(applicability_domain: Mapping[str, Any]) -> 
     )
 
 
+def _impute_mordred_for_ad(frame: pd.DataFrame, medians: Mapping[str, float]) -> pd.DataFrame:
+    """Reuse only training statistics and leave entirely unobserved rows invalid."""
+    columns = [column for column in medians if column in frame]
+    if not columns:
+        return frame
+    values = _coerce_numeric_frame(frame, columns).replace([np.inf, -np.inf], np.nan)
+    observed = values.notna().any(axis=1)
+    filled = values.fillna(medians)
+    filled.loc[~observed] = np.nan
+    return pd.concat([frame.drop(columns=columns), filled], axis=1)
+
+
 def fit_modern_applicability_domain(
     *,
     feature_frame: pd.DataFrame,
@@ -1602,6 +1627,17 @@ def fit_modern_applicability_domain(
     ad_dir.mkdir(parents=True, exist_ok=True)
     method_payloads: Dict[str, Dict[str, Any]] = {}
     errors: Dict[str, str] = {}
+    # Mordred descriptors may be undefined for particular structures. Learn
+    # their medians only from the training partition, never from all_feature_frame.
+    mordred = [c for c in feature_columns if c.startswith("mordred_") and c in feature_frame]
+    medians = {}
+    if mordred:
+        values = _coerce_numeric_frame(feature_frame, mordred).replace([np.inf, -np.inf], np.nan)
+        medians = values.median().dropna().to_dict()
+        feature_columns = [c for c in feature_columns if c not in mordred or c in medians]
+        feature_frame = _impute_mordred_for_ad(feature_frame, medians)
+        if all_feature_frame is not None:
+            all_feature_frame = _impute_mordred_for_ad(all_feature_frame, medians)
 
     if BOUNDING_BOX_METHOD in requested_methods:
         bounding = fit_bounding_box_domain(
@@ -1722,6 +1758,8 @@ def fit_modern_applicability_domain(
         "requested_methods": requested_methods,
         "fit_errors": errors,
     }
+    if medians:
+        manifest["mordred_training_medians"] = medians
     if BOUNDING_BOX_METHOD in method_payloads:
         manifest["bounds_path"] = method_payloads[BOUNDING_BOX_METHOD].get("bounds_path")
     if ISOLATION_FOREST_METHOD in method_payloads:
@@ -1859,6 +1897,8 @@ def score_modern_applicability_domain(
         }
 
     methods = manifest.get("methods") or {}
+    if manifest.get("mordred_training_medians"):
+        feature_frame = _impute_mordred_for_ad(feature_frame, manifest["mordred_training_medians"])
     method_scores: Dict[str, pd.DataFrame] = {}
     method_summaries: Dict[str, Any] = {}
     if BOUNDING_BOX_METHOD in methods or manifest.get("method") == BOUNDING_BOX_METHOD:
@@ -2136,6 +2176,75 @@ def _tabular_representation_name(record: PredictionModelRecord) -> Optional[str]
     )
 
 
+def advanced_representation_name(record: PredictionModelRecord) -> Optional[str]:
+    name = str(_tabular_representation_name(record) or "").strip().lower()
+    return name if name in ADVANCED_FEATURE_PREFIXES else None
+
+
+def prepare_advanced_features(
+    source: pd.DataFrame,
+    record: PredictionModelRecord,
+    feature_columns: Sequence[str],
+    *,
+    cache: Optional[Dict[Tuple[str, str], pd.DataFrame]] = None,
+) -> pd.DataFrame:
+    """Rebuild one advanced representation, optionally sharing it across a single ensemble call."""
+    name = advanced_representation_name(record)
+    if not name or (feature_columns and all(c in source for c in feature_columns)):
+        return source
+    from .advanced_features import feature_recipe, feature_schema_digest, generate_features
+
+    summary = record.training_data_summary or {}
+    sources = [record.inference_profile, summary, summary.get("feature_preparation")]
+    if record.metadata_path and Path(record.metadata_path).is_file():
+        sources.append(json.loads(Path(record.metadata_path).read_text()))
+    saved = [
+        source_meta["generator_recipe"]
+        for source_meta in sources
+        if isinstance(source_meta, Mapping) and source_meta.get("generator_recipe")
+    ]
+    active = feature_recipe(name)
+    if not saved or any(recipe != active for recipe in saved):
+        raise InvalidPredictionInputError(
+            f"Missing or mismatched {name} generator recipe for {record.model_id}. "
+            "Use the original training environment or provide all trained feature columns."
+        )
+    try:
+        column = resolve_smiles_column_name(source, (record.task.smiles_columns or ["smiles"])[0])
+    except KeyError as exc:
+        raise InvalidPredictionInputError(
+            f"Prediction with {name} requires SMILES or all trained feature columns."
+        ) from exc
+    # Check each member's recipe before looking up features for this input.
+    key = (name, column)
+    generated = cache.get(key) if cache is not None else None
+    if generated is None:
+        smiles = standardize_smiles_column(source[[column]].copy(), column)[column]
+        if smiles.isna().any():
+            raise InvalidPredictionInputError(f"Invalid SMILES in {name} prediction input.")
+        generated = generate_features(name, smiles.tolist())
+        if (
+            not generated.index.equals(pd.RangeIndex(len(source)))
+            or not generated.columns.is_unique
+            or not all(c.startswith(ADVANCED_FEATURE_PREFIXES[name]) for c in generated)
+            or (
+                active.get("schema_sha256")
+                and feature_schema_digest(generated.columns) != active["schema_sha256"]
+            )
+        ):
+            raise InvalidPredictionInputError(f"Invalid {name} feature table shape or schema.")
+        if cache is not None:
+            cache[key] = generated
+    missing = [c for c in feature_columns if c not in generated]
+    if missing:
+        raise InvalidPredictionInputError(
+            f"Missing {name} features after generation: {missing[:10]}"
+        )
+    # A partial set of supplied features may belong to a different recipe.
+    source = source.drop(columns=generated.columns, errors="ignore").reset_index(drop=True)
+    return pd.concat([source, generated.reset_index(drop=True)], axis=1)
+
+
 def _feature_columns(record: PredictionModelRecord, manifest: Mapping[str, Any]) -> List[str]:
     methods = manifest.get("methods") or {}
     method = methods.get(BOUNDING_BOX_METHOD) or {}
@@ -2159,6 +2268,8 @@ def prepare_tabular_features_for_ad(
 ) -> pd.DataFrame:
     """Rebuild the tabular feature frame used by LightGBM/TabICL models."""
     source = pd.read_csv(Path(input_csv).expanduser())
+    if advanced_representation_name(record):
+        return prepare_advanced_features(source, record, feature_columns)
     existing = [column for column in feature_columns if column in source.columns]
     if len(existing) == len(feature_columns):
         return source
@@ -2180,6 +2291,7 @@ def prepare_tabular_features_for_ad(
     feature_dir.mkdir(parents=True, exist_ok=True)
     toolkit = MolecularFeatureToolkit()
     feature_frames: List[pd.DataFrame] = []
+    identity_columns = ["smiles", ROW_ID] if ROW_ID in source else ["smiles"]
     if spec.use_morgan_binary:
         output_csv = feature_dir / "morgan_binary.csv"
         toolkit.smiles_to_morgan_fingerprints(
@@ -2187,7 +2299,7 @@ def prepare_tabular_features_for_ad(
             smiles_column=smiles_column,
             output_csv=str(output_csv),
             include_input_columns=True,
-            input_columns_to_keep=["smiles"],
+            input_columns_to_keep=identity_columns,
             feature_prefix="fp_",
             fingerprint_kind="binary",
             n_jobs=1,
@@ -2200,7 +2312,7 @@ def prepare_tabular_features_for_ad(
             smiles_column=smiles_column,
             output_csv=str(output_csv),
             include_input_columns=True,
-            input_columns_to_keep=["smiles"],
+            input_columns_to_keep=identity_columns,
             feature_prefix="cfp_",
             fingerprint_kind="count",
             n_jobs=1,
@@ -2214,7 +2326,7 @@ def prepare_tabular_features_for_ad(
             output_csv=str(output_csv),
             descriptor_set=str(spec.descriptor_set or "basic"),
             include_input_columns=True,
-            input_columns_to_keep=["smiles"],
+            input_columns_to_keep=identity_columns,
             n_jobs=1,
         )
         feature_frames.append(pd.read_csv(output_csv))
@@ -2222,6 +2334,8 @@ def prepare_tabular_features_for_ad(
     assembled = source.copy()
     additions: List[pd.DataFrame] = []
     for frame in feature_frames:
+        if ROW_ID in source:
+            frame = align_rows(source, frame)
         columns_to_add = [
             column
             for column in feature_columns
@@ -2331,6 +2445,8 @@ def score_record_applicability_domain(
                 ffn_block_index=int(fingerprint_meta.get("ffn_block_index") or -1),
             )
             feature_frame = pd.read_csv(fingerprints["fingerprints_path"])
+            if ROW_ID in input_frame:
+                feature_frame = align_rows(input_frame, feature_frame)
         except Exception as exc:
             reason = f"Chemprop embedding extraction failed for applicability-domain scoring: {exc}"
             scores = _schema_mismatch_scores(
@@ -2365,6 +2481,8 @@ def score_record_applicability_domain(
         score_label=score_label,
         metadata_path=record.metadata_path,
     )
+    if ROW_ID in input_frame and result.get("scores") is not None:
+        result["scores"][ROW_ID] = input_frame[ROW_ID].to_numpy()
     if result.get("available"):
         plots = build_modern_ad_plots(
             result["scores"],

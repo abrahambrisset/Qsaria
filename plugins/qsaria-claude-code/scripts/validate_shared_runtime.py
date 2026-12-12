@@ -73,12 +73,14 @@ def validate() -> list[str]:
             "qsaria_create_experiment",
             "qsaria_list_experiments",
             "qsaria_complete_experiment",
+            "qsaria_preview_protocol",
+            "qsaria_search_protocol_papers",
         }
     )
     specs = list(all_specs(profile="qsaria"))
     actual_tools = {spec.mcp_name for spec in specs}
     expected_runtime_tools = expected_tools | OPERATION_TOOLS
-    if len(actual_tools) != 53 or actual_tools != expected_runtime_tools:
+    if len(actual_tools) != 55 or actual_tools != expected_runtime_tools:
         missing = sorted(expected_runtime_tools - actual_tools)
         extra = sorted(actual_tools - expected_runtime_tools)
         errors.append(
@@ -107,7 +109,7 @@ def main() -> int:
     print("Qsaria shared runtime validation: PASS")
     print("- coordinator contract: external_mcp_coordinator_v1")
     print("- supported clients: codex_v1, claude_code_v1, claude_science_v1")
-    print("- deterministic tool inventory: 46 synchronous + 7 durable-operation")
+    print("- deterministic tool inventory: 48 synchronous + 7 durable-operation")
     print("- bootstrap persistence writes: none")
     return 0
 

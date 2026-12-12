@@ -104,15 +104,15 @@ def validate() -> list[str]:
     from cs_copilot.mcp.tools_registry import all_specs
 
     actual_tools = {spec.mcp_name for spec in all_specs(profile="qsaria")}
-    if len(actual_tools) != 53:
+    if len(actual_tools) != 55:
         errors.append(
-            f"expected 53 Qsaria tools (46 synchronous + 7 operation), got {len(actual_tools)}"
+            f"expected 55 Qsaria tools (48 synchronous + 7 operation), got {len(actual_tools)}"
         )
     if not OPERATION_TOOLS.issubset(actual_tools):
         errors.append("live MCP operation tools are incomplete")
     synchronous_tools = actual_tools - OPERATION_TOOLS
-    if len(synchronous_tools) != 46:
-        errors.append(f"expected unchanged 46 synchronous tools, got {len(synchronous_tools)}")
+    if len(synchronous_tools) != 48:
+        errors.append(f"expected 48 synchronous tools, got {len(synchronous_tools)}")
     roles = contract.get("roles") or {}
     if set(roles) != {*EXPECTED_PROFILES, "QSARIA_REPORT"}:
         errors.append("Science role contract must define exactly five specialists")
@@ -181,7 +181,7 @@ def main() -> int:
     print("Qsaria Claude Science bundle: PASS")
     print("- skills: 7")
     print("- profiles: coordinator + 5 specialists")
-    print("- deterministic tools: 46 synchronous + 7 durable-operation tools")
+    print("- deterministic tools: 48 synchronous + 7 durable-operation tools")
     return 0
 
 

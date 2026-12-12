@@ -13,6 +13,7 @@ def _spec(
     summary: str,
     read_only: bool,
     group: str = "qsaria_lifecycle",
+    open_world: bool = False,
 ) -> QsariaLifecycleSpec:
     return QsariaLifecycleSpec(
         mcp_name=name,
@@ -22,7 +23,7 @@ def _spec(
         group=group,
         read_only=read_only,
         destructive=False,
-        open_world=False,
+        open_world=open_world,
     )
 
 
@@ -34,9 +35,36 @@ SPECS: list[QsariaLifecycleSpec] = [
         read_only=True,
     ),
     _spec(
+        name="qsaria_preview_protocol",
+        method="preview_protocol",
+        summary=(
+            "Preview an editable protocol without saving it. Supply question, endpoint, unit, "
+            "task_type and deployment in fields, with optional audience, validation, metric, "
+            "tolerance, accepted evidence, and explicitly selected inline practices. Supply "
+            "previous_snapshot and changed fields to revise it. Optionally include a partial "
+            "training or benchmark request to receive an executable request and estimate "
+            "the number of fits using the proposed trial and fold counts. "
+            "Use the accepted snapshot in create_experiment to freeze the protocol."
+        ),
+        read_only=True,
+    ),
+    _spec(
+        name="qsaria_search_protocol_papers",
+        method="search_protocol_papers",
+        summary=(
+            "Search Europe PMC for an explicit public topic, DOI, or PMID. Returns cited "
+            "paper candidates. Selection, rationale, and applicability belong in the protocol."
+        ),
+        read_only=True,
+        open_world=True,
+    ),
+    _spec(
         name="qsaria_create_experiment",
         method="create",
-        summary="Create a new durable Qsaria experiment for scientific work that writes.",
+        summary=(
+            "Create a durable Qsaria experiment. Optionally freeze an accepted preview "
+            "snapshot or resolve explicit protocol fields and selected inline practices."
+        ),
         read_only=False,
     ),
     _spec(

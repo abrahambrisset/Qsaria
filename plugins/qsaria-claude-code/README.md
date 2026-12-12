@@ -79,7 +79,7 @@ uv run --no-sync python plugins/qsaria-claude-code/scripts/smoke_claude_plugin.p
 ```
 
 The shared-runtime check verifies the additive multi-client bootstrap, the
-unchanged 46-tool synchronous contract used by Claude Code, and the seven
+48-tool synchronous contract used by Claude Code, and the seven
 durable-operation tools reserved for short-timeout clients. It creates no
 experiment. The smoke script runs the official Claude validator when a
 `claude` CLI is in `PATH`; otherwise it reports a non-failing skip.

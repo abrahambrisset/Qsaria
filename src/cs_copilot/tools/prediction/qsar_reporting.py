@@ -9,6 +9,8 @@ import math
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional
 
+from .qsar_contracts import TUNING_METRIC_DIRECTIONS
+
 CLASSIFICATION_TASK_TYPES = {
     "classification",
     "binary_classification",
@@ -97,6 +99,230 @@ def _metric_columns(task_type: str) -> tuple[tuple[str, str], ...]:
     return CLASSIFICATION_COLUMNS if _is_classification(task_type) else REGRESSION_COLUMNS
 
 
+REGRESSION_ADDITIONS = (
+    ("bias", "Signed bias"),
+    ("spearman", "Spearman"),
+    ("absolute_error_tolerance", "Tolerance"),
+    ("within_tolerance", "Fraction within tolerance"),
+)
+CLASSIFICATION_ADDITIONS = (
+    ("average_precision", "Average precision"),
+    ("prevalence", "Event prevalence"),
+    ("score_prevalence", "Event prevalence among scored rows"),
+    ("mcc", "MCC"),
+    ("brier_score", "Brier score"),
+    ("log_loss", "Log loss"),
+)
+
+
+def _available_columns(task_type: str, rows: List[Dict[str, Any]]) -> tuple:
+    extras = CLASSIFICATION_ADDITIONS if _is_classification(task_type) else REGRESSION_ADDITIONS
+    return _metric_columns(task_type) + tuple(
+        (k, title) for k, title in extras if any(k in _mapping(row.get("metrics")) for row in rows)
+    )
+
+
+def render_scorecard(
+    metrics: Mapping[str, Any],
+    *,
+    task_type: str,
+    unit: Optional[str] = None,
+    split: Optional[str] = None,
+    primary_metric: Optional[str] = None,
+    direction: Optional[str] = None,
+    experience: str = "expert",
+) -> str:
+    """Describe previously measured metrics without making model-selection decisions."""
+    if primary_metric and direction is None:
+        direction = TUNING_METRIC_DIRECTIONS.get(primary_metric)
+    unit = unit or metrics.get("unit")
+    columns = _available_columns(task_type, [{"metrics": metrics}])
+    lines = ["### Scorecard", ""]
+    if split:
+        lines.append(f"Evaluation split: {_safe_cell(split)}")
+    if primary_metric:
+        lines.append(
+            f"Primary metric: {_safe_cell(primary_metric)}"
+            + (f" ({_safe_cell(direction)})" if direction else "")
+        )
+    if unit:
+        lines.append(f"Endpoint unit: {_safe_cell(unit)}")
+    scored = metrics.get("scored_count", metrics.get("n"))
+    eligible = metrics.get("eligible_count")
+    if scored is not None:
+        coverage = f" ({100 * scored / eligible:.1f}%)" if eligible else ""
+        lines.append(
+            f"Scored rows: {scored}" + (f" / {eligible}{coverage}" if eligible is not None else "")
+        )
+    for key, label in (
+        ("positive_class", "Event label"),
+        ("decision_threshold", "Decision threshold"),
+        ("class_labels", "Class order"),
+    ):
+        if metrics.get(key) is not None:
+            lines.append(f"{label}: {_safe_cell(metrics[key])}")
+    lines.extend(["", "| Metric | Value |", "| --- | --- |"])
+    for key, label in columns:
+        if key in metrics:
+            value = metrics[key]
+            if key == "within_tolerance" and value is not None:
+                display = f"{100 * value:.1f}%"
+            else:
+                display = _safe_cell(value)
+            lines.append(f"| {label} | {display} |")
+    if _is_classification(task_type) and metrics.get("class_count"):
+        if "decision_threshold" not in metrics and metrics.get("class_count") == 2:
+            lines.append(
+                "Decision metrics use the model’s returned class labels; a decision threshold was not recorded."
+            )
+        if metrics.get("class_count") == 2 and "brier_score" not in metrics:
+            lines.append("Brier score requires valid probabilities for the event class.")
+        if metrics.get("class_count") > 2 and "log_loss" not in metrics:
+            lines.append(
+                "Log loss requires valid probabilities for every model class in the recorded class order."
+            )
+    if "r2" in metrics and metrics["r2"] is None:
+        lines.append("R² is undefined when the measured values have zero variance.")
+    if metrics.get("n_scores") is not None:
+        lines.append(f"Rows with valid event scores: {metrics['n_scores']}")
+    if metrics.get("per_class"):
+        lines.extend(["", "| Class | Recall | Support |", "| --- | --- | --- |"])
+        lines.extend(
+            f"| {_safe_cell(row['class_label'])} | {_safe_cell(row.get('recall'))} | {_safe_cell(row.get('support'))} |"
+            for row in metrics["per_class"]
+        )
+    if experience == "guided":
+        if "bias" in metrics:
+            lines.extend(
+                ["", "Positive bias means the model tends to predict above the measurements."]
+            )
+        if "absolute_error_tolerance" in metrics:
+            tol = _safe_cell(metrics["absolute_error_tolerance"])
+            lines.append(
+                f"The tolerance counts predictions within ±{tol} {unit or 'endpoint units'} of the measurement."
+            )
+            if (
+                str(unit).lower() in {"logs", "log₁₀(mol/l)", "log10(mol/l)"}
+                and 0 <= metrics["absolute_error_tolerance"] <= 15
+            ):
+                lines.append(
+                    f"That is a factor of {10 ** metrics['absolute_error_tolerance']:.3g} in concentration."
+                )
+        if "score_prevalence" in metrics or "prevalence" in metrics:
+            lines.extend(
+                [
+                    "",
+                    "For average precision, the baseline is the positive fraction among rows with valid scores.",
+                ]
+            )
+    return "\n".join(lines)
+
+
+def _protocol_scorecards(result: Mapping[str, Any], *, external: bool = False) -> Dict[str, str]:
+    presentation = _mapping(result.get("scorecard_presentation"))
+    task = str(result.get("task_type") or "regression")
+    if external:
+        values = _mapping(result.get("target_metrics"))
+        if not values:
+            values = {"external": _mapping(result.get("metrics"))}
+    else:
+        by_split = _mapping(result.get("metrics"))
+        values = {
+            part: by_split[part]
+            for part in ("validation", "test", "outer_oof")
+            if by_split.get(part)
+        }
+    cards: Dict[str, str] = {}
+    for label, measured in values.items():
+        if not isinstance(measured, Mapping):
+            continue
+        additions = CLASSIFICATION_ADDITIONS if _is_classification(task) else REGRESSION_ADDITIONS
+        if (
+            not presentation
+            and not any(key in measured for key, _ in additions)
+            and not measured.get("per_class")
+        ):
+            continue
+        cards[label] = render_scorecard(
+            measured,
+            task_type=task,
+            split=(
+                f"external / {label}"
+                if external
+                else ("pooled outer-fold predictions" if label == "outer_oof" else label)
+            ),
+            primary_metric=presentation.get("metric"),
+            direction=presentation.get("direction"),
+            unit=result.get("unit"),
+            experience=presentation.get("audience", "expert"),
+        )
+    for split, reason in _mapping(result.get("tolerance_unavailable_by_split")).items():
+        if split in cards:
+            cards[split] += "\n\nTolerance rate unavailable. " + str(reason)
+    return cards
+
+
+def apply_regression_tolerance(result: Dict[str, Any], *, target: str, tolerance: float) -> None:
+    """Score paired, labeled output artifacts; preserve each split's original evaluation role."""
+    import pandas as pd
+
+    from .training_orchestration import _prediction_columns, compute_regression_metrics
+
+    if not math.isfinite(tolerance) or tolerance < 0:
+        raise ValueError("absolute_error_tolerance must be finite and nonnegative.")
+    result["absolute_error_tolerance"] = tolerance
+    reasons = {}
+    for subset in ("validation", "test"):
+        previous = _mapping(_mapping(result.get("metrics")).get(subset))
+        path = result.get(f"{subset}_predictions_path")
+        if not path or not Path(path).is_file():
+            if previous and "within_tolerance" not in previous:
+                reasons[subset] = (
+                    "Paired observations and predictions for this split were unavailable."
+                )
+            continue
+        frame = pd.read_csv(path)
+        actual, predicted = _prediction_columns(frame, target)
+        # A target-named column alone often contains the prediction. Only the
+        # artifact's explicitly labeled observations may supply reference values.
+        if (
+            not actual
+            or not predicted
+            or (actual == target and predicted in ("prediction", target))
+        ):
+            if "within_tolerance" not in previous:
+                reasons[subset] = (
+                    "The prediction artifact did not identify distinct observations and predictions."
+                )
+            continue
+        measured = compute_regression_metrics(
+            frame[actual],
+            frame[predicted],
+            target_column=target,
+            absolute_error_tolerance=tolerance,
+        )
+        if previous and (
+            (previous.get("n") is not None and previous["n"] != measured.get("n"))
+            or (
+                previous.get("rmse") is not None
+                and (
+                    measured.get("rmse") is None
+                    or not math.isclose(
+                        previous["rmse"], measured["rmse"], rel_tol=1e-6, abs_tol=1e-9
+                    )
+                )
+            )
+        ):
+            raise ValueError(
+                f"{subset} predictions disagree with the recorded metrics for {target}."
+            )
+        measured["eligible_count"] = len(frame)
+        measured["scored_count"] = measured["n"]
+        result.setdefault("metrics", {})[subset] = {**previous, **measured}
+    if reasons:
+        result["tolerance_unavailable_by_split"] = reasons
+
+
 def _display(value: Any) -> str:
     if value is None:
         return "non calculable"
@@ -135,7 +361,7 @@ def _metric_rows_markdown(
             )
         return "### Metriques d'evaluation\n\nAucune metrique disponible."
 
-    metric_columns = _metric_columns(task_type)
+    metric_columns = _available_columns(task_type, rows)
     target_values = {row.get("target") for row in rows if row.get("target")}
     include_target = len(target_values) > 1
     headers = ["Source"]
@@ -221,37 +447,28 @@ def _training_metric_rows(result: Mapping[str, Any]) -> List[Dict[str, Any]]:
                     "metrics": selection_metrics,
                 }
             )
+    metrics = result.get("metrics") or {}
     for split_name, source in (
         ("validation", "validation interne"),
         ("test", "test interne"),
+        ("outer_oof", "pooled outer-fold predictions"),
     ):
         summary = ad_splits.get(split_name)
         if isinstance(summary, Mapping):
             rows.extend(_rows_from_ad_split(source=source, summary=summary, target=target))
-    if rows:
-        return rows
-
-    metrics = result.get("metrics") or {}
-    if isinstance(metrics.get("validation"), Mapping):
-        rows.append(
-            {
-                "source": "validation interne",
-                "target": target,
-                "ad_subset": "all",
-                "n": metrics["validation"].get("n"),
-                "metrics": metrics["validation"],
-            }
-        )
-    if isinstance(metrics.get("test"), Mapping):
-        rows.append(
-            {
-                "source": "test interne",
-                "target": target,
-                "ad_subset": "all",
-                "n": metrics["test"].get("n"),
-                "metrics": metrics["test"],
-            }
-        )
+        elif split_name == "validation" and rows:
+            # The selection score already describes these validation predictions.
+            continue
+        elif isinstance(metrics.get(split_name), Mapping) and metrics[split_name]:
+            rows.append(
+                {
+                    "source": source,
+                    "target": target,
+                    "ad_subset": "all",
+                    "n": metrics[split_name].get("n"),
+                    "metrics": metrics[split_name],
+                }
+            )
     return rows
 
 
@@ -400,7 +617,13 @@ def _ad_markdown(ad: Mapping[str, Any], *, source_label: str = "training") -> st
 
 
 def _artifacts_markdown(payload: Mapping[str, Any]) -> str:
+    payload = {**payload, **_mapping(payload.get("nested_cv"))}
     groups = {
+        "Nested cross-validation": (
+            "fold_manifest_path",
+            "outer_fold_metrics_path",
+            "outer_oof_predictions_path",
+        ),
         "Archive complete": ("training_bundle", "bundle_file_ref", "bundle_download_tag"),
         "Session training": ("output_dir", "summary_path", "config_path", "splits_path"),
         "Predictions": ("validation_predictions_path", "test_predictions_path", "predictions_path"),
@@ -457,7 +680,7 @@ def _canonical_metric_table(
     """Build one factual metric table without a report-section heading."""
     if not rows:
         return None
-    metric_columns = _metric_columns(task_type)
+    metric_columns = _available_columns(task_type, rows)
     targets = {row.get("target") for row in rows if row.get("target")}
     include_target = len(targets) > 1
     headers: List[str] = []
@@ -1028,6 +1251,15 @@ def _compact_fold_and_campaign_facts(result: Mapping[str, Any]) -> Dict[str, Any
 def _evaluation_scope(result: Mapping[str, Any], *, metrics_status: str) -> Dict[str, Any]:
     strategy_type = str(result.get("validation_strategy_type") or "").lower()
     strategy = _mapping(result.get("validation_strategy"))
+    if strategy_type == "nested_cv":
+        return {
+            "scope": "internal",
+            "heading_key": "nested_cv_outer_fold_results",
+            "statement": (
+                "Inner folds select hyperparameters. Each outer training partition is refitted "
+                "and predicts its held-out rows once. The pooled score estimates this procedure."
+            ),
+        }
     # A normal holdout test split remains internal evidence.  Only the
     # explicitly requested outer test of a CV contract is external within a
     # training workflow; separately labelled datasets use the dedicated
@@ -1138,8 +1370,23 @@ def _training_report_facts(result: Mapping[str, Any], *, metrics_status: str) ->
             },
             "training_protocol": {
                 "backend": result.get("backend_name"),
+                **({"estimator": result["estimator"]} if result.get("estimator") else {}),
                 "task_type": result.get("task_type"),
                 "representation": result.get("representation_name"),
+                **{
+                    key: result[key]
+                    for key in (
+                        "foundation_model",
+                        "foundation_checkpoint_sha256",
+                        "generator_recipe",
+                    )
+                    if key in result
+                },
+                **(
+                    {"feature_diagnostics": result["feature_preparation"]["diagnostics"]}
+                    if (result.get("feature_preparation") or {}).get("diagnostics")
+                    else {}
+                ),
                 "validation_protocol": protocol,
                 "validation_strategy_type": result.get("validation_strategy_type"),
                 "validation_strategy": result.get("validation_strategy"),
@@ -1212,6 +1459,15 @@ def build_training_reporting_handoff(result: Mapping[str, Any]) -> Dict[str, Any
         f"- Cibles: `{', '.join(map(str, result.get('target_columns') or [])) or 'non specifie'}`",
         f"- Strategie: `{protocol or 'non specifie'}`",
     ]
+    if result.get("estimator"):
+        protocol_lines.append(f"- Estimateur: `{result['estimator']}`")
+    if result.get("clip_to_training_range"):
+        protocol_lines.append("- Feature bounds use the training minimum and maximum for each fit.")
+        for subset, counts in (result.get("feature_clipping") or {}).items():
+            protocol_lines.append(
+                f"- {subset}: clipped {counts['n_values_clipped']} descriptor values "
+                f"across {counts['n_rows_clipped']} rows."
+            )
     if any(
         result.get(key) is not None
         for key in ("effective_train_count", "validation_count", "test_count")
@@ -1222,8 +1478,28 @@ def build_training_reporting_handoff(result: Mapping[str, Any]) -> Dict[str, Any
             f"validation={result.get('validation_count')}, "
             f"test={result.get('test_count')}"
         )
+    if result.get("foundation_model"):
+        protocol_lines.append(f"- Fine-tuned {result['foundation_model']} with a new task head.")
+    if result.get("generator_recipe"):
+        recipe = result["generator_recipe"]
+        protocol_lines.append(
+            f"- Generated {recipe['feature_count']} features using {recipe['name']}."
+        )
     tuning = result.get("hyperparameter_tuning") or {}
-    if isinstance(tuning, Mapping):
+    nested = _mapping(result.get("nested_cv"))
+    if nested:
+        decision = (
+            "Nested cross-validation completed. The experiment produced an evaluation scorecard."
+        )
+        protocol_lines.extend(
+            [
+                f"- Outer folds: {nested['n_outer_folds']}. Inner folds per outer fold: {nested['n_inner_folds']}.",
+                f"- Completed fits: {nested['n_fits']}. Pooled outer-fold predictions: {nested['n_rows']}.",
+                "- Each outer fold used settings selected within its training partition. "
+                "A deployment model requires a separate full-data fit.",
+            ]
+        )
+    elif isinstance(tuning, Mapping) and tuning and tuning.get("status") != "disabled":
         objective = tuning.get("objective") or {}
         protocol_lines.extend(
             [
@@ -1236,7 +1512,10 @@ def build_training_reporting_handoff(result: Mapping[str, Any]) -> Dict[str, Any
             ]
         )
         selection_protocol = tuning.get("selection_protocol") or {}
-        if selection_protocol.get("applicability_domain_used_for_selection") is False:
+        if (
+            result.get("backend_name") == "chemprop"
+            and selection_protocol.get("applicability_domain_used_for_selection") is False
+        ):
             protocol_lines.append(
                 "- Note Chemprop: la sélection utilise `val_loss` globale native; l'AD n'influence pas le classement."
             )
@@ -1283,6 +1562,24 @@ def build_training_reporting_handoff(result: Mapping[str, Any]) -> Dict[str, Any
                 **variant_table,
             }
     report_facts = _training_report_facts(result, metrics_status=str(metrics_status or ""))
+    fit_budget = _mapping(result.get("workflow")).get("fit_budget")
+    if fit_budget:
+        report_facts["training_protocol"]["fit_budget"] = _json_safe(fit_budget)
+    if result.get("n_fits") is not None:
+        report_facts["training_protocol"]["n_fits"] = result["n_fits"]
+    if result.get("clip_to_training_range"):
+        report_facts["training_protocol"]["clip_to_training_range"] = True
+        report_facts["training_protocol"]["feature_clipping"] = _json_safe(
+            result.get("feature_clipping", {})
+        )
+    if nested:
+        report_facts["validation_studies"]["nested_cv"] = _json_safe(nested)
+        for key in ("fold_manifest_path", "outer_fold_metrics_path", "outer_oof_predictions_path"):
+            if nested.get(key):
+                report_facts["artifacts"][key] = nested[key]
+    cards = _protocol_scorecards(result)
+    if cards:
+        report_facts["scorecards"] = cards
     report_facts["tables_present"] = list(report_tables)
     report_facts["table_policy"] = {
         "maximum": 3,
@@ -1302,7 +1599,8 @@ def build_training_reporting_handoff(result: Mapping[str, Any]) -> Dict[str, Any
             rows=_training_metric_rows(result),
             task_type=str(result.get("task_type") or ""),
             metrics_status=str(metrics_status or ""),
-        ),
+        )
+        + ("\n\n" + "\n\n".join(cards.values()) if cards else ""),
         "applicability_domain_markdown": _ad_markdown(result.get("applicability_domain") or {}),
         "robustness_limits_summary": (
             "Validation utilisee pour diagnostic et reporting; aucune nouvelle politique "
@@ -1368,6 +1666,11 @@ def build_external_evaluation_reporting_handoff(result: Mapping[str, Any]) -> Di
             },
         }
     )
+    if result.get("feature_clipping"):
+        report_facts["evaluation"]["feature_clipping"] = _json_safe(result["feature_clipping"])
+    cards = _protocol_scorecards(result, external=True)
+    if cards:
+        report_facts["scorecards"] = cards
     return {
         "report_facts": report_facts,
         "report_tables": report_tables,
@@ -1378,7 +1681,8 @@ def build_external_evaluation_reporting_handoff(result: Mapping[str, Any]) -> Di
         "evaluation_metrics_markdown": _metric_rows_markdown(
             rows=_external_metric_rows(result),
             task_type=str(result.get("task_type") or ""),
-        ),
+        )
+        + ("\n\n" + "\n\n".join(cards.values()) if cards else ""),
         "applicability_domain_markdown": _ad_markdown(ad, source_label=str(label)),
         "governance_markdown": governance_markdown(
             final_status=result.get("status"),

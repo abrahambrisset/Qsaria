@@ -28,6 +28,8 @@ LIFECYCLE_TOOLS = {
     "qsaria_create_experiment",
     "qsaria_list_experiments",
     "qsaria_complete_experiment",
+    "qsaria_preview_protocol",
+    "qsaria_search_protocol_papers",
 }
 COORDINATOR_BUILTINS = {"AskUserQuestion", "WebFetch", "WebSearch"}
 FORBIDDEN_TOOLS = {
@@ -196,8 +198,8 @@ def _validate_contracts(errors: list[str]) -> dict[str, Any]:
         errors.append("agent-tools contract must define exactly the five Qsaria roles")
     all_tools = {tool for tools in role_tools.values() for tool in tools}
     all_tools.update(LIFECYCLE_TOOLS)
-    if len(all_tools) != 46:
-        errors.append(f"expected 46 Qsaria tools, found {len(all_tools)}")
+    if len(all_tools) != 48:
+        errors.append(f"expected 48 Qsaria tools, found {len(all_tools)}")
     return contract
 
 

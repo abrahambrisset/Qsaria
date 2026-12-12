@@ -23,6 +23,7 @@ from cs_copilot.tools.activity_cliffs import ACTIVITY_CLIFF_ANNOTATION_PREFIX
 from cs_copilot.tools.chemistry.standardize import resolve_smiles_column_name
 from cs_copilot.tools.features.molecular_feature_toolkit import MolecularFeatureToolkit
 
+from .applicability_domain import advanced_representation_name, prepare_advanced_features
 from .backend import (
     BackendNotAvailableError,
     InvalidPredictionInputError,
@@ -32,6 +33,7 @@ from .backend import (
     PredictionTaskSpec,
 )
 from .backend_capabilities import enrich_backend_environment
+from .prediction_rows import ROW_ID, align_rows
 from .qsar_contracts import LightGBMRunRequest
 from .qsar_splitters import build_full_train_split_payload, build_qsar_split_payload
 from .qsar_training_policy import describe_compute_environment, project_now, safe_slug
@@ -264,7 +266,7 @@ class LightGBMBackend(PredictionBackend):
                     f"Categorical feature column '{column}' is missing from the feature frame."
                 )
             mapping = dict((category_mappings or {}).get(column) or {})
-            if not mapping:
+            if category_mappings is None:
                 for raw_value in encoded[column].tolist():
                     normalized = _normalize_category_value(raw_value)
                     if normalized is None or normalized in mapping:
@@ -427,6 +429,8 @@ class LightGBMBackend(PredictionBackend):
         model_record: PredictionModelRecord,
         feature_columns: List[str],
     ) -> pd.DataFrame:
+        if advanced_representation_name(model_record):
+            return prepare_advanced_features(df, model_record, feature_columns)
         representation_name = (
             (model_record.inference_profile or {}).get("representation_name")
             or (model_record.training_data_summary or {}).get("representation_name")
@@ -452,6 +456,7 @@ class LightGBMBackend(PredictionBackend):
         feature_dir.mkdir(parents=True, exist_ok=True)
         toolkit = MolecularFeatureToolkit()
         feature_frames: List[pd.DataFrame] = []
+        identity_columns = ["smiles", ROW_ID] if ROW_ID in df else ["smiles"]
 
         if spec.use_morgan_binary:
             output_csv = str(feature_dir / "morgan_binary.csv")
@@ -460,7 +465,7 @@ class LightGBMBackend(PredictionBackend):
                 smiles_column=smiles_column,
                 output_csv=output_csv,
                 include_input_columns=True,
-                input_columns_to_keep=["smiles"],
+                input_columns_to_keep=identity_columns,
                 fingerprint_kind="binary",
                 n_jobs=1,
             )
@@ -472,7 +477,7 @@ class LightGBMBackend(PredictionBackend):
                 smiles_column=smiles_column,
                 output_csv=output_csv,
                 include_input_columns=True,
-                input_columns_to_keep=["smiles"],
+                input_columns_to_keep=identity_columns,
                 fingerprint_kind="count",
                 n_jobs=1,
             )
@@ -485,7 +490,7 @@ class LightGBMBackend(PredictionBackend):
                 output_csv=output_csv,
                 descriptor_set=str(spec.descriptor_set or "basic"),
                 include_input_columns=True,
-                input_columns_to_keep=["smiles"],
+                input_columns_to_keep=identity_columns,
                 n_jobs=1,
             )
             feature_frames.append(_strip_unnamed_columns(pd.read_csv(output_csv)))
@@ -493,6 +498,8 @@ class LightGBMBackend(PredictionBackend):
         assembled = df.copy()
         feature_additions: List[pd.DataFrame] = []
         for feature_df in feature_frames:
+            if ROW_ID in df:
+                feature_df = align_rows(df, feature_df)
             columns_to_add = [
                 column
                 for column in feature_columns
@@ -507,6 +514,12 @@ class LightGBMBackend(PredictionBackend):
     def _is_gpu_runtime_unavailable(self, exc: Exception) -> bool:
         message = str(exc).lower()
         return "no opencl device found" in message or "opencl" in message
+
+    def accepts_precomputed_input(
+        self, model_record: PredictionModelRecord, source_df: pd.DataFrame
+    ) -> bool:
+        columns = model_record.inference_profile.get("feature_columns")
+        return bool(columns) and all(column in source_df for column in columns)
 
     def predict_from_csv(
         self,
@@ -588,6 +601,8 @@ class LightGBMBackend(PredictionBackend):
                     output[target_columns[0]] = output["prediction"]
         except Exception as exc:
             raise PredictionExecutionError(f"LightGBM prediction failed: {exc}") from exc
+        if ROW_ID in df:
+            output[ROW_ID] = df[ROW_ID].to_numpy()
         with S3.open(preds_path, "w") as fh:
             output.to_csv(fh, index=False)
 
@@ -832,21 +847,23 @@ class LightGBMBackend(PredictionBackend):
                 return {}
             if task_is_classification:
                 proba_frame = pd.DataFrame(probabilities) if probabilities is not None else None
-                positive_scores = (
-                    pd.Series(proba_frame.iloc[:, 1]).reset_index(drop=True)
-                    if proba_frame is not None
-                    and len(class_labels) == 2
-                    and proba_frame.shape[1] >= 2
-                    else None
-                )
+                if proba_frame is not None and proba_frame.shape[1] == len(class_labels):
+                    proba_frame.columns = class_labels
+                else:
+                    proba_frame = None
                 return compute_classification_metrics(
                     decode_classification_labels(y_true.reset_index(drop=True), class_labels),
                     decode_classification_labels(y_hat.reset_index(drop=True), class_labels),
                     class_labels=class_labels,
-                    positive_scores=positive_scores,
+                    class_probabilities=proba_frame,
                     target_column=target_column,
                 )
-            return compute_regression_metrics(y_true, y_hat, target_column=target_column)
+            return compute_regression_metrics(
+                y_true,
+                y_hat,
+                target_column=target_column,
+                absolute_error_tolerance=request.absolute_error_tolerance,
+            )
 
         validation_metrics = _split_metrics(y_val, y_val_pred, y_val_proba)
         if validation_metrics:

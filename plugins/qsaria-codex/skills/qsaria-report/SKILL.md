@@ -22,3 +22,5 @@ Read [report-contract.md](references/report-contract.md), [scientific-invariants
 ## Return the handoff
 
 Build the common envelope with `agent=qsaria_report`, the saved report artifact, factual warnings, blockers, and a concise summary. Use only `completed`, `partial`, or `terminal_failure`: this single final mission never returns `retryable_error` or `needs_user_input`. For `completed` or `partial`, set `artifact_ids` to exactly the single artifact returned by `qsaria_report_save`. If verification fails after saving, return `terminal_failure` and claim that same artifact as unvalidated evidence. Call `qsaria_record_handoff` exactly once, immediately before returning its normalized envelope to the coordinator. Do not include the coordinator's separate analysis.
+
+When a protocol is present, use the saved audience and endpoint unit. Explain the scientific choices for a guided audience or summarize them compactly for an expert. Preserve the same scored populations, metric values, and limitations. Cite accepted paper evidence as rationale for the protocol.

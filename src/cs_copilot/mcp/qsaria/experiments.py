@@ -244,6 +244,7 @@ class ExperimentManager:
                     "get_operation_result",
                 ],
                 "coordination": ["record_handoff", "complete_experiment"],
+                "protocol": ["preview_protocol", "search_protocol_papers"],
                 "reporting": ["build_report_context", "save_report"],
                 "scientific_surfaces": [
                     "curation",
@@ -483,6 +484,8 @@ class ExperimentManager:
         report_language: str = "fr",
         metadata: Mapping[str, Any] | None = None,
         experiment_id: str | None = None,
+        protocol: dict[str, Any] | None = None,
+        practices: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         """Create an experiment and both public/private state documents."""
 
@@ -505,6 +508,21 @@ class ExperimentManager:
             metadata=metadata_payload,
             versions=self._versions(),
         )
+        if practices and protocol is None:
+            raise ValueError("A modeling protocol is required when applying practices.")
+        if protocol is not None:
+            from cs_copilot.tools.prediction.modeling_protocol import (
+                replay_protocol,
+                resolve_protocol,
+            )
+
+            if "snapshot_id" in protocol:
+                if practices:
+                    raise ValueError("A frozen protocol already contains its resolved practices.")
+                snapshot = replay_protocol(protocol)
+            else:
+                snapshot = resolve_protocol(protocol, practices or ())
+            public_state["modeling_protocol"] = snapshot.model_dump(mode="json")
         runtime_state = new_runtime_state(resolved_id)
         with self._locked(resolved_id, create=True):
             if self._state_exists(resolved_id):
@@ -1034,10 +1052,19 @@ class ExperimentManager:
                 for packet in reporting_packets
                 if isinstance(packet.get("report_tables"), Mapping) and packet.get("report_tables")
             ]
+            protocol_context = {}
+            if snapshot := public_state.get("modeling_protocol"):
+                from cs_copilot.tools.prediction.modeling_protocol import (
+                    render_protocol,
+                    replay_protocol,
+                )
+
+                protocol_context["protocol_summary"] = render_protocol(replay_protocol(snapshot))
             return {
                 "schema_version": REPORT_CONTEXT_SCHEMA_VERSION,
                 "experiment_id": resolved_id,
                 "experiment": json_safe(public_state),
+                **protocol_context,
                 "handoffs": json_safe(public_state.get("handoffs") or []),
                 "report_facts": report_facts,
                 "report_tables": report_tables,

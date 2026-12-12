@@ -26,7 +26,7 @@ def _run(name: str, *arguments: str) -> subprocess.CompletedProcess[str]:
 def test_science_bundle_validator_passes() -> None:
     result = _run("validate_science_bundle.py")
     assert result.returncode == 0, f"{result.stdout}\n{result.stderr}"
-    assert "46 synchronous + 7 durable-operation tools" in result.stdout
+    assert "48 synchronous + 7 durable-operation tools" in result.stdout
 
 
 def test_science_compatibility_signatures_are_current() -> None:
@@ -44,7 +44,7 @@ def test_science_compatibility_signatures_are_current() -> None:
     assert compatibility["minimum_claude_science_version"] == "0.1.21"
     assert compatibility["operation_contract"] == {
         "schema_version": "1.0",
-        "synchronous_tools": 46,
+        "synchronous_tools": 48,
         "durable_operation_tools": 7,
         "poll_interval_seconds": 20,
         "cancellation": False,

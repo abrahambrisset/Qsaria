@@ -8,10 +8,12 @@ import json
 from pathlib import Path
 from typing import Any, Dict, Mapping, Optional
 
+import numpy as np
 import pandas as pd
 
 from cs_copilot.tools.features.molecular_feature_toolkit import MolecularFeatureToolkit
 
+from .applicability_domain import advanced_representation_name, prepare_advanced_features
 from .backend import (
     BackendNotAvailableError,
     InvalidPredictionInputError,
@@ -26,11 +28,17 @@ from .backend_capabilities import (
     backend_requires_feature_preparation,
     enrich_backend_environment,
 )
-from .chemprop_backend import ChempropBackend
-from .lightgbm_backend import LightGBMBackend
+from .backend_factory import build_default_component_backends
+from .prediction_rows import ROW_ID, align_rows
 from .qsar_training_policy import safe_slug
-from .tabicl_backend import TabICLBackend
-from .training_orchestration import is_classification_task, is_multiclass_task, json_safe_label
+from .tabular_representations import TABULAR_REPRESENTATIONS
+from .training_orchestration import (
+    classification_probabilities_from_frame,
+    classification_probability_columns,
+    is_classification_task,
+    json_safe_label,
+    label_key,
+)
 
 
 def _read_csv(path: str | Path) -> pd.DataFrame:
@@ -43,7 +51,11 @@ def _prediction_column(frame: pd.DataFrame, target_columns: list[str]) -> str:
     for column in target_columns:
         if column in frame.columns:
             return column
-    numeric = [column for column in frame.columns if pd.api.types.is_numeric_dtype(frame[column])]
+    numeric = [
+        column
+        for column in frame.columns
+        if column != ROW_ID and pd.api.types.is_numeric_dtype(frame[column])
+    ]
     if numeric:
         return numeric[-1]
     raise InvalidPredictionInputError(
@@ -74,6 +86,49 @@ def _expected_feature_columns(record: PredictionModelRecord) -> list[str]:
     profile = record.inference_profile or {}
     columns = profile.get("feature_columns") or profile.get("features") or []
     return [str(column) for column in columns]
+
+
+def _component_probabilities(
+    frame: pd.DataFrame, record: PredictionModelRecord, labels: list[Any], strategy: str
+) -> Optional[np.ndarray]:
+    """Map named class probabilities (or a legacy binary score) to the ensemble class order."""
+    member_labels = record.inference_profile.get("class_labels") or []
+    if (
+        labels
+        and member_labels
+        and {label_key(v) for v in labels} != {label_key(v) for v in member_labels}
+    ):
+        raise InvalidPredictionInputError("Member and ensemble class labels differ.")
+    probabilities = classification_probabilities_from_frame(frame, member_labels or labels)
+    if probabilities is not None and labels:
+        positions = [label_key(c) for c in probabilities.columns]
+        probabilities = probabilities.iloc[
+            :, [positions.index(label_key(label)) for label in labels]
+        ]
+
+    if probabilities is None and len(labels) == 2 and "positive_probability" in frame:
+        # Legacy majority-vote manifests specified positive-class order only at ensemble level.
+        if len(member_labels) == 2 or strategy == "majority_vote":
+            positive_label = (member_labels or labels)[1]
+            positive = pd.to_numeric(frame["positive_probability"], errors="raise")
+            if label_key(positive_label) != label_key(labels[1]):
+                positive = 1 - positive
+            probabilities = pd.DataFrame({labels[0]: 1 - positive, labels[1]: positive})
+    if probabilities is None:
+        if strategy == "soft_vote":
+            raise InvalidPredictionInputError(
+                "Soft voting needs probabilities for each recorded class."
+            )
+        return None
+    matrix = probabilities.to_numpy(dtype=float)
+    if (
+        not np.isfinite(matrix).all()
+        or (matrix < 0).any()
+        or (matrix > 1).any()
+        or not np.allclose(matrix.sum(axis=1), 1.0, atol=1e-6, rtol=0)
+    ):
+        raise InvalidPredictionInputError("Invalid per-class probabilities.")
+    return matrix
 
 
 def _finite_float(value: Any) -> Optional[float]:
@@ -107,11 +162,7 @@ class EnsembleBackend(PredictionBackend):
         *,
         backend_capabilities: Optional[Mapping[str, BackendCapabilities]] = None,
     ) -> None:
-        self.backends = backends or {
-            "chemprop": ChempropBackend(),
-            "lightgbm": LightGBMBackend(),
-            "tabicl": TabICLBackend(),
-        }
+        self.backends = build_default_component_backends() if backends is None else backends
         self.backend_capabilities: Dict[str, BackendCapabilities] = {
             **BACKEND_CAPABILITIES,
             **dict(backend_capabilities or {}),
@@ -161,19 +212,15 @@ class EnsembleBackend(PredictionBackend):
             "catalog_consensus_classification",
         }:
             raise InvalidPredictionInputError("Unsupported ensemble_kind for this V1 backend.")
-        if (
-            payload.get("ensemble_kind") == "catalog_consensus_regression"
-            and payload.get("aggregation_strategy") != "median"
-        ):
+        if payload.get("ensemble_kind") == "catalog_consensus_regression" and payload.get(
+            "aggregation_strategy"
+        ) not in {"median", "mean"}:
+            raise InvalidPredictionInputError("Regression aggregation must be mean or median.")
+        if payload.get("ensemble_kind") == "catalog_consensus_classification" and payload.get(
+            "aggregation_strategy"
+        ) not in {"majority_vote", "soft_vote"}:
             raise InvalidPredictionInputError(
-                "Only median aggregation is supported for regression ensemble V1."
-            )
-        if (
-            payload.get("ensemble_kind") == "catalog_consensus_classification"
-            and payload.get("aggregation_strategy") != "majority_vote"
-        ):
-            raise InvalidPredictionInputError(
-                "Only majority_vote aggregation is supported for classification ensemble V1."
+                "Classification aggregation must be majority_vote or soft_vote."
             )
         components = payload.get("components")
         if not isinstance(components, list) or not components:
@@ -193,6 +240,10 @@ class EnsembleBackend(PredictionBackend):
         self, component: Dict[str, Any], ensemble_record: PredictionModelRecord
     ) -> PredictionModelRecord:
         task_payload = component.get("task") or {}
+        profile = dict(component.get("inference_profile") or {})
+        for key in ("representation_name", "generator_recipe"):
+            if component.get(key):
+                profile.setdefault(key, component[key])
         return PredictionModelRecord(
             model_id=str(component.get("model_id")),
             backend_name=str(component.get("backend_name")),
@@ -204,7 +255,7 @@ class EnsembleBackend(PredictionBackend):
             status=component.get("status", "workflow_demo"),
             known_metrics=dict(component.get("known_metrics") or {}),
             training_data_summary=dict(component.get("training_data_summary") or {}),
-            inference_profile=dict(component.get("inference_profile") or {}),
+            inference_profile=profile,
             selection_hints=dict(component.get("selection_hints") or {}),
             applicability_domain=dict(component.get("applicability_domain") or {}),
             task=PredictionTaskSpec(
@@ -215,6 +266,24 @@ class EnsembleBackend(PredictionBackend):
                 or ensemble_record.task.target_columns,
             ),
         )
+
+    def accepts_precomputed_input(
+        self, model_record: PredictionModelRecord, source_df: pd.DataFrame
+    ) -> bool:
+        """A descriptor-only table is usable if it supplies every member's required inputs."""
+        payload = self._load_payload(self.validate_model_path(model_record.model_path))
+        for component in payload["components"]:
+            record = self._component_record(component, model_record)
+            backend = self.backends.get(record.backend_name)
+            if backend is None or not self._requires_feature_preparation(record.backend_name):
+                return False
+            columns = _expected_feature_columns(record)
+            if columns and all(column in source_df for column in columns):
+                continue
+            accepts = getattr(backend, "accepts_precomputed_input", None)
+            if accepts is None or not accepts(record, source_df):
+                return False
+        return True
 
     def _prepare_component_input_csv(
         self,
@@ -228,6 +297,7 @@ class EnsembleBackend(PredictionBackend):
         slug: str,
         feature_cache: Dict[str, str],
         prefer_rdkit_all: bool,
+        advanced_cache: Optional[Dict[tuple[str, str], pd.DataFrame]] = None,
     ) -> str:
         if not self._requires_feature_preparation(backend_name):
             return source_csv
@@ -236,16 +306,36 @@ class EnsembleBackend(PredictionBackend):
         if expected_columns and all(column in source_df.columns for column in expected_columns):
             return source_csv
 
+        if advanced_representation_name(record):
+            assembled = prepare_advanced_features(
+                source_df, record, expected_columns, cache=advanced_cache
+            )
+            component_input = work_dir / "_feature_inputs" / f"{slug}_input.csv"
+            component_input.parent.mkdir(parents=True, exist_ok=True)
+            assembled.to_csv(component_input, index=False)
+            return str(component_input)
+
         representation = _component_representation(component).strip().lower()
-        needs_morgan = "morgan" in representation or any(
-            column.startswith("fp_") for column in expected_columns
+        spec = TABULAR_REPRESENTATIONS.get(representation)
+        needs_binary = (
+            spec.use_morgan_binary
+            if spec
+            else ("morgan" in representation or any(c.startswith("fp_") for c in expected_columns))
         )
-        needs_rdkit = "rdkit" in representation or any(
-            column.startswith("desc_") for column in expected_columns
+        needs_count = (
+            spec.use_morgan_count if spec else any(c.startswith("cfp_") for c in expected_columns)
         )
-        if not needs_morgan and not needs_rdkit:
+        needs_rdkit = (
+            spec.use_rdkit
+            if spec
+            else ("rdkit" in representation or any(c.startswith("desc_") for c in expected_columns))
+        )
+        if not (needs_binary or needs_count or needs_rdkit):
             return source_csv
         if "smiles" not in source_df.columns:
+            accepts = getattr(self.backends[backend_name], "accepts_precomputed_input", None)
+            if accepts is not None and accepts(record, source_df):
+                return source_csv
             raise InvalidPredictionInputError(
                 f"Cannot prepare tabular features for `{record.model_id}`: normalized `smiles` column is missing."
             )
@@ -254,14 +344,22 @@ class EnsembleBackend(PredictionBackend):
         feature_dir.mkdir(parents=True, exist_ok=True)
         feature_csvs: list[str] = []
 
-        if needs_morgan:
-            cache_key = "morgan_radius2_2048"
+        identity_columns = ["smiles", ROW_ID] if ROW_ID in source_df else ["smiles"]
+        for kind, prefix, needed in (
+            ("binary", "fp_", needs_binary),
+            ("count", "cfp_", needs_count),
+        ):
+            if not needed:
+                continue
+            cache_key = f"morgan_{kind}_radius2_2048"
             if cache_key not in feature_cache:
                 result = self.feature_toolkit.smiles_to_morgan_fingerprints(
                     input_csv=source_csv,
                     smiles_column="smiles",
-                    output_csv=str(feature_dir / "morgan_radius2_2048_fp.csv"),
-                    input_columns_to_keep=["smiles"],
+                    output_csv=str(feature_dir / f"{cache_key}.csv"),
+                    fingerprint_kind=kind,
+                    feature_prefix=prefix,
+                    input_columns_to_keep=identity_columns,
                 )
                 feature_cache[cache_key] = str(result["output_csv"])
             feature_csvs.append(feature_cache[cache_key])
@@ -282,7 +380,7 @@ class EnsembleBackend(PredictionBackend):
                     smiles_column="smiles",
                     output_csv=str(feature_dir / f"rdkit_{descriptor_set}.csv"),
                     descriptor_set=descriptor_set,
-                    input_columns_to_keep=["smiles"],
+                    input_columns_to_keep=identity_columns,
                 )
                 feature_cache[cache_key] = str(result["output_csv"])
             feature_csvs.append(feature_cache[cache_key])
@@ -294,7 +392,9 @@ class EnsembleBackend(PredictionBackend):
                 raise InvalidPredictionInputError(
                     f"Feature table `{feature_csv}` has {len(feature_df)} rows for {len(assembled)} inputs."
                 )
-            if "smiles" in feature_df.columns and not feature_df["smiles"].equals(
+            if ROW_ID in source_df and ROW_ID in feature_df:
+                feature_df = align_rows(source_df, feature_df)
+            elif "smiles" in feature_df.columns and not feature_df["smiles"].equals(
                 assembled["smiles"]
             ):
                 raise InvalidPredictionInputError(
@@ -371,10 +471,10 @@ class EnsembleBackend(PredictionBackend):
             ensemble_kind == "catalog_consensus_classification"
             or is_classification_task(model_record.task.task_type)
         )
-        if task_is_classification and is_multiclass_task(model_record.task.task_type):
-            raise InvalidPredictionInputError(
-                "Ensemble multiclass classification is not enabled in this QSARIA version."
-            )
+        strategy = payload["aggregation_strategy"]
+        labels = payload.get("class_labels") or []
+        if strategy == "soft_vote" and len(labels) < 2:
+            raise InvalidPredictionInputError("Soft voting requires a recorded class vocabulary.")
         components = payload.get("components") or []
         output_path = Path(preds_path).expanduser()
         output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -386,10 +486,12 @@ class EnsembleBackend(PredictionBackend):
         source_df = _read_csv(component_input_csv)
         component_columns: Dict[str, pd.Series] = {}
         component_probability_columns: Dict[str, pd.Series] = {}
+        class_probabilities: list[np.ndarray] = []
         component_paths: Dict[str, str] = {}
         component_input_paths: Dict[str, str] = {}
         component_summaries: list[Dict[str, Any]] = []
         feature_cache: Dict[str, str] = {}
+        advanced_cache: Dict[tuple[str, str], pd.DataFrame] = {}
         prefer_rdkit_all = False
         for component in components:
             backend_name = str(component.get("backend_name") or "")
@@ -436,6 +538,7 @@ class EnsembleBackend(PredictionBackend):
                     work_dir=work_dir,
                     slug=slug,
                     feature_cache=feature_cache,
+                    advanced_cache=advanced_cache,
                     prefer_rdkit_all=prefer_rdkit_all,
                 )
                 backend.predict_from_csv(
@@ -445,6 +548,8 @@ class EnsembleBackend(PredictionBackend):
                     return_uncertainty=False,
                 )
                 frame = _read_csv(component_path)
+                if ROW_ID in source_df:
+                    frame = align_rows(source_df, frame)
                 if task_is_classification:
                     column = (
                         "prediction"
@@ -463,20 +568,30 @@ class EnsembleBackend(PredictionBackend):
                             f"Component `{record.model_id}` did not return a classification prediction column."
                         )
                     values = frame[column].map(json_safe_label)
-                    if "positive_probability" in frame.columns:
+                    probabilities = _component_probabilities(frame, record, labels, strategy)
+                    if probabilities is not None:
+                        class_probabilities.append(probabilities)
+                        if len(labels) == 2:
+                            component_probability_columns[f"positive_probability_{slug}"] = (
+                                pd.Series(probabilities[:, 1])
+                            )
+                    elif not labels and "positive_probability" in frame:
                         component_probability_columns[f"positive_probability_{slug}"] = (
-                            pd.to_numeric(
-                                frame["positive_probability"],
-                                errors="coerce",
-                            ).reset_index(drop=True)
+                            pd.to_numeric(frame["positive_probability"])
                         )
                 else:
                     column = _prediction_column(frame, record.task.target_columns)
                     values = pd.to_numeric(frame[column], errors="coerce")
+                if values.isna().any() or (
+                    not task_is_classification and not np.isfinite(values).all()
+                ):
+                    raise InvalidPredictionInputError("Missing or non-finite member prediction.")
                 if len(values) != len(source_df):
                     raise InvalidPredictionInputError(
                         f"Component `{record.model_id}` returned {len(values)} predictions for {len(source_df)} inputs."
                     )
+                if f"prediction_{slug}" in component_columns:
+                    raise InvalidPredictionInputError(f"Duplicate component identifier: {slug}")
                 component_columns[f"prediction_{slug}"] = values.reset_index(drop=True)
                 component_paths[slug] = str(component_path)
                 component_input_paths[slug] = prepared_input_csv
@@ -485,6 +600,8 @@ class EnsembleBackend(PredictionBackend):
                         "model_id": record.model_id,
                         "component_slug": slug,
                         "backend_name": backend_name,
+                        "estimator": component.get("estimator")
+                        or record.inference_profile.get("estimator"),
                         "representation_name": _component_representation(component) or "unknown",
                         "prediction_column": f"prediction_{slug}",
                         "predictions_path": str(component_path),
@@ -504,19 +621,30 @@ class EnsembleBackend(PredictionBackend):
 
         component_df = pd.DataFrame(component_columns)
         if task_is_classification:
-            modes = component_df.mode(axis=1, dropna=True)
-            majority = modes[0] if 0 in modes.columns else pd.Series([None] * len(component_df))
-            vote_fraction = component_df.eq(majority, axis=0).sum(axis=1) / float(
+            mean_probabilities = (
+                np.mean(class_probabilities, axis=0)
+                if len(class_probabilities) == len(component_columns)
+                else None
+            )
+            if strategy == "soft_vote":
+                winner = pd.Series([labels[i] for i in np.argmax(mean_probabilities, axis=1)])
+            else:
+                modes = component_df.mode(axis=1, dropna=True)
+                winner = modes[0] if 0 in modes.columns else pd.Series([None] * len(component_df))
+            vote_fraction = component_df.eq(winner, axis=0).sum(axis=1) / float(
                 len(component_columns)
             )
             aggregate = pd.DataFrame(
                 {
-                    "prediction": majority,
-                    "ensemble_prediction_class": majority,
+                    "prediction": winner,
+                    "ensemble_prediction_class": winner,
                     "ensemble_vote_fraction": vote_fraction,
                     "ensemble_component_count": len(component_columns),
                 }
             )
+            if mean_probabilities is not None:
+                for index, column in enumerate(classification_probability_columns(labels)):
+                    aggregate[column] = mean_probabilities[:, index]
             if component_probability_columns:
                 probability_df = pd.DataFrame(component_probability_columns)
                 aggregate["positive_probability"] = probability_df.mean(axis=1, skipna=True)
@@ -527,7 +655,11 @@ class EnsembleBackend(PredictionBackend):
         else:
             aggregate = pd.DataFrame(
                 {
-                    "prediction": component_df.median(axis=1),
+                    "prediction": (
+                        component_df.mean(axis=1)
+                        if strategy == "mean"
+                        else component_df.median(axis=1)
+                    ),
                     "ensemble_prediction_median": component_df.median(axis=1),
                     "ensemble_prediction_mean": component_df.mean(axis=1),
                     "ensemble_prediction_std": component_df.std(axis=1, ddof=0),
@@ -537,6 +669,8 @@ class EnsembleBackend(PredictionBackend):
                 }
             )
         result_df = pd.concat([aggregate, component_df], axis=1)
+        if ROW_ID in source_df:
+            result_df[ROW_ID] = source_df[ROW_ID].to_numpy()
         result_df.to_csv(output_path, index=False)
         ensemble_inference_summary = {
             "report_kind": "ensemble_inference",
@@ -546,11 +680,11 @@ class EnsembleBackend(PredictionBackend):
             "rows_in": int(len(source_df)),
             "rows_predicted": int(len(result_df)),
             "rows_failed": 0,
-            "aggregation_strategy": "majority_vote" if task_is_classification else "median",
+            "aggregation_strategy": strategy,
             "official_prediction_column": (
                 "ensemble_prediction_class"
                 if task_is_classification
-                else "ensemble_prediction_median"
+                else f"ensemble_prediction_{strategy}"
             ),
             "uncertainty_strategy": (
                 "vote_fraction" if task_is_classification else "component_disagreement_std"
@@ -566,7 +700,7 @@ class EnsembleBackend(PredictionBackend):
             "prediction_summary": (
                 aggregate["ensemble_prediction_class"].value_counts(dropna=False).to_dict()
                 if task_is_classification
-                else _numeric_summary(aggregate["ensemble_prediction_median"])
+                else _numeric_summary(aggregate["prediction"])
             ),
             "disagreement_summary": (
                 _numeric_summary(aggregate["ensemble_vote_fraction"])
@@ -590,7 +724,7 @@ class EnsembleBackend(PredictionBackend):
             "component_input_paths": component_input_paths,
             "components": component_summaries,
             "component_count": len(component_columns),
-            "aggregation_strategy": "majority_vote" if task_is_classification else "median",
+            "aggregation_strategy": strategy,
             "uncertainty_strategy": (
                 "vote_fraction" if task_is_classification else "component_disagreement_std"
             ),

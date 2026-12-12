@@ -105,6 +105,9 @@ def test_qsar_training_toolkit_exposes_shared_tuning_engine_registry():
     assert engine["name"] == "optuna_tpe_multivariate"
     assert engine["backend_availability"]["lightgbm"]["status"] == "supported"
     assert "optuna_tpe_multivariate" in environment["tuning_engines"]
+    nested = next(row for row in environment["validation_strategies"] if row["kind"] == "nested_cv")
+    assert nested["outer_refits"] == 5
+    assert nested["inner_folds"] == 3
 
 
 def test_feature_preparation_compaction_drops_removed_legacy_marker():

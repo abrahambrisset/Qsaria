@@ -47,7 +47,7 @@ For curation-only work, use `Partie 1 : Curation` with this stable order: `Sourc
 
 For ordinary prediction, use: `Modele utilise`, `Resultats des predictions`, `Evaluation de fiabilite par statut AD`, `Resume statistique`, `Interpretation des valeurs Y`, `Fichier de resultats complet`, and `Recommandations d'utilisation`.
 
-For ensemble inference, use: `Modele ensemble utilise`, `Composants appeles`, `Resultats des predictions`, `Desaccord inter-composants`, `Resume statistique`, `Fichiers generes`, and `Limites et recommandations`. The official consensus is the returned median; component standard deviation is disagreement, not calibrated uncertainty.
+For ensemble inference, use: `Modele ensemble utilise`, `Composants appeles`, `Resultats des predictions`, `Desaccord inter-composants`, `Resume statistique`, `Fichiers generes`, and `Limites et recommandations`. Report the aggregation returned by the tool. Regression uses median or mean. Classification uses majority or probability voting. Component standard deviation measures disagreement.
 
 For ensemble creation or evaluation, use: `Objectif`, `Inventaire des modeles compatibles`, `Criteres de selection`, `Composants retenus`, `Composants non retenus`, `Modele ensemble cree`, `Evaluations disponibles`, and `Fichiers generes`. Do not claim ensemble improvement without same-row ensemble evaluation evidence.
 

@@ -24,6 +24,7 @@ import pandas as pd
 from cs_copilot.storage import S3
 from cs_copilot.tools.activity_cliffs import ACTIVITY_CLIFF_ANNOTATION_PREFIX
 
+from .applicability_domain import advanced_representation_name, prepare_advanced_features
 from .backend import (
     BackendNotAvailableError,
     InvalidPredictionInputError,
@@ -33,12 +34,13 @@ from .backend import (
     PredictionTaskSpec,
 )
 from .backend_capabilities import enrich_backend_environment
+from .prediction_rows import ROW_ID
 from .qsar_contracts import TabICLRunRequest
 from .qsar_splitters import build_full_train_split_payload, build_qsar_split_payload
 from .qsar_training_policy import project_now
 from .training_orchestration import (
+    classification_metrics_from_prediction_frame,
     classification_task_kind,
-    compute_classification_metrics,
     compute_regression_metrics,
     decode_classification_labels,
     encode_classification_labels,
@@ -324,6 +326,12 @@ class TabICLBackend(PredictionBackend):
                     return None
         return None
 
+    def accepts_precomputed_input(
+        self, model_record: PredictionModelRecord, source_df: pd.DataFrame
+    ) -> bool:
+        columns = model_record.inference_profile.get("feature_columns")
+        return bool(columns) and all(column in source_df for column in columns)
+
     def predict_from_csv(
         self,
         input_csv: str,
@@ -351,6 +359,12 @@ class TabICLBackend(PredictionBackend):
 
         target_columns = list(model_record.task.target_columns)
         feature_columns = list((model_record.inference_profile or {}).get("feature_columns", []))
+        if advanced_representation_name(model_record):
+            if not feature_columns:
+                raise InvalidPredictionInputError(
+                    "TabICL advanced representations require the trained feature_columns schema."
+                )
+            df = prepare_advanced_features(df, model_record, feature_columns)
         if not feature_columns:
             feature_columns = self._select_feature_columns(df, target_columns, {})
 
@@ -397,6 +411,8 @@ class TabICLBackend(PredictionBackend):
                     output[target_columns[0]] = output["prediction"]
         except Exception as exc:
             raise PredictionExecutionError(f"TabICL prediction failed: {exc}") from exc
+        if ROW_ID in df:
+            output[ROW_ID] = df[ROW_ID].to_numpy()
         with S3.open(preds_path, "w") as fh:
             output.to_csv(fh, index=False)
 
@@ -729,7 +745,6 @@ class TabICLBackend(PredictionBackend):
                         "prediction_class_code": split_pred.reset_index(drop=True).astype(int),
                     }
                 )
-                positive_scores = None
                 if split_proba is not None:
                     proba = pd.DataFrame(split_proba)
                     for index, class_label in enumerate(class_labels[: proba.shape[1]]):
@@ -739,14 +754,15 @@ class TabICLBackend(PredictionBackend):
                                 errors="coerce",
                             )
                         )
-                    if proba.shape[1] >= 2:
-                        positive_scores = pd.to_numeric(proba.iloc[:, 1], errors="coerce")
-                        predictions_df["positive_probability"] = positive_scores
-                metrics = compute_classification_metrics(
-                    y_true_labels,
-                    y_pred_labels,
+                    if len(class_labels) == 2 and proba.shape[1] >= 2:
+                        predictions_df["positive_probability"] = pd.to_numeric(
+                            proba.iloc[:, 1], errors="coerce"
+                        )
+                metrics = classification_metrics_from_prediction_frame(
+                    predictions_df,
+                    true_column="y_true",
+                    prediction_column="y_pred",
                     class_labels=class_labels,
-                    positive_scores=positive_scores,
                     target_column=target_column,
                 )
             else:
@@ -763,6 +779,7 @@ class TabICLBackend(PredictionBackend):
                     predictions_df["y_true"].astype(float),
                     predictions_df["y_pred"].astype(float),
                     target_column=target_column,
+                    absolute_error_tolerance=request.absolute_error_tolerance,
                 )
             with S3.open(str(path), "w") as fh:
                 predictions_df.to_csv(fh, index=False)

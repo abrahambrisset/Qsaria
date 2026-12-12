@@ -1,0 +1,41 @@
+{
+  "task_type": "regression",
+  "target_columns": [
+    "logS"
+  ],
+  "validation": {
+    "kind": "nested_cv",
+    "split_family": "scaffold",
+    "n_outer_folds": 2,
+    "n_inner_folds": 2,
+    "seed": 42
+  },
+  "selection_metric": "rmse",
+  "backends": [
+    "sklearn",
+    "chemprop"
+  ],
+  "sklearn_estimators": [
+    "ridge"
+  ],
+  "sklearn_clip_estimators": [
+    "ridge"
+  ],
+  "representation_names": [
+    "mordred_2d",
+    "chemeleon_frozen"
+  ],
+  "chemprop_foundation_models": [
+    "scratch",
+    "CheMeleon"
+  ],
+  "chemprop_epochs": 3,
+  "nested_search_trials": 1,
+  "nested_ensemble_members": [
+    "sklearn_ridge_mordred_2d",
+    "sklearn_ridge_chemeleon_frozen",
+    "chemprop_default",
+    "chemprop_chemeleon"
+  ],
+  "nested_ensemble_weighting": "inner_cv"
+}

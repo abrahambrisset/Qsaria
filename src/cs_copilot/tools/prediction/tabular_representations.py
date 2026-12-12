@@ -5,7 +5,10 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
-from typing import Any, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
+
+if TYPE_CHECKING:
+    from .qsar_contracts import QsariaBenchmarkRequest
 
 
 @dataclass(frozen=True)
@@ -18,6 +21,7 @@ class TabularRepresentationSpec:
     use_morgan_count: bool = False
     use_rdkit: bool = False
     descriptor_set: Optional[str] = None
+    generator: Optional[str] = None
     automatic: bool = False
     description: str = ""
 
@@ -47,6 +51,18 @@ TABULAR_REPRESENTATIONS: Dict[str, TabularRepresentationSpec] = {
         use_morgan_count=True,
         automatic=True,
         description="Count-based ECFP/Morgan fingerprint bins.",
+    ),
+    "mordred_2d": TabularRepresentationSpec(
+        name="mordred_2d",
+        display_name="Mordred 2D descriptors",
+        generator="mordred_2d",
+        description="Mordred Community descriptors without conformer generation.",
+    ),
+    "chemeleon_frozen": TabularRepresentationSpec(
+        name="chemeleon_frozen",
+        display_name="CheMeleon frozen fingerprint",
+        generator="chemeleon_frozen",
+        description="Fixed graph embeddings from the pretrained CheMeleon encoder.",
     ),
     "morgan_binary_count_rdkit_all": TabularRepresentationSpec(
         name="morgan_binary_count_rdkit_all",
@@ -143,6 +159,144 @@ def tabular_candidates_for_backend(
         }
         for spec in specs
     ]
+
+
+def sklearn_benchmark_candidates(
+    estimators: List[str],
+    *,
+    include_candidate_variants: bool,
+    clip_estimators: Optional[List[str]] = None,
+    representation_names: Optional[List[str]] = None,
+) -> List[Dict[str, Any]]:
+    """Cross the requested estimators with the campaign's tabular representations."""
+    representations = tabular_candidates_for_backend(
+        "sklearn",
+        representation_names=representation_names,
+        single_default_protocol=None if include_candidate_variants else "standard_qsar",
+    )
+    return [
+        {
+            **row,
+            "estimator": estimator,
+            **({"clip_to_training_range": True} if estimator in (clip_estimators or []) else {}),
+            "candidate_id": tabular_candidate_id(
+                f"sklearn_{estimator}", row["representation_name"]
+            ),
+        }
+        for estimator in estimators
+        for row in representations
+    ]
+
+
+def sklearn_nested_ensembles(
+    estimators: List[str],
+    *,
+    include_candidate_variants: bool,
+    representation_names: Optional[List[str]] = None,
+) -> List[Dict[str, Any]]:
+    """Keep the requested ensemble membership fixed across representations and folds."""
+    if not estimators:
+        return []
+    representations = tabular_candidates_for_backend(
+        "sklearn_ensemble",
+        representation_names=representation_names,
+        single_default_protocol=None if include_candidate_variants else "standard_qsar",
+    )
+    return [
+        {
+            **row,
+            "backend_name": "ensemble",
+            "member_ids": [
+                tabular_candidate_id(f"sklearn_{estimator}", row["representation_name"])
+                for estimator in estimators
+            ],
+        }
+        for row in representations
+    ]
+
+
+def benchmark_plan(
+    request: QsariaBenchmarkRequest,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, str]]:
+    """Expand the same campaign for cost previews and execution, before runtime checks."""
+    nested = request.validation.kind == "nested_cv"
+    variants = request.include_candidate_variants
+    names = request.representation_names
+    candidates: list[dict[str, Any]] = []
+    excluded: dict[str, str] = {}
+    for backend in request.backends:
+        if nested and len(request.target_columns) != 1:
+            excluded[backend] = f"Nested {backend} evaluation requires exactly one target."
+        elif nested and backend == "tabicl":
+            excluded[backend] = "Nested cross-validation is unavailable for TabICL."
+        elif nested and backend == "chemprop" and not request.chemprop_foundation_models:
+            # Existing nested requests can list Chemprop implicitly. Require a deliberate
+            # choice before spending a full nested search budget on neural fits.
+            excluded[backend] = "Select chemprop_foundation_models to budget nested graph fits."
+        elif backend == "chemprop":
+            for variant in request.chemprop_foundation_models or ["scratch"]:
+                candidate = {
+                    "backend_name": "chemprop",
+                    "candidate_id": (
+                        "chemprop_default" if variant == "scratch" else "chemprop_chemeleon"
+                    ),
+                    "representation_name": "molecular_graph",
+                }
+                if variant != "scratch":
+                    candidate["foundation_model"] = variant
+                if request.chemprop_epochs is not None:
+                    candidate["epochs"] = request.chemprop_epochs
+                if not nested and (request.chemprop_foundation_models or request.chemprop_epochs):
+                    candidate["fixed_configuration"] = True
+                candidates.append(candidate)
+        elif backend == "sklearn":
+            candidates.extend(
+                sklearn_benchmark_candidates(
+                    request.sklearn_estimators,
+                    include_candidate_variants=variants,
+                    clip_estimators=request.sklearn_clip_estimators,
+                    representation_names=names,
+                )
+            )
+        else:
+            selected = (
+                (request.tabicl_candidate_variants or names) if backend == "tabicl" else names
+            )
+            candidates.extend(
+                tabular_candidates_for_backend(
+                    backend,
+                    representation_names=selected,
+                    single_default_protocol=None if variants else "standard_qsar",
+                )
+            )
+
+    ensembles = sklearn_nested_ensembles(
+        request.nested_ensemble_estimators,
+        include_candidate_variants=variants,
+        representation_names=names,
+    )
+    if request.nested_ensemble_members:
+        member_ids = request.nested_ensemble_members
+        missing = set(member_ids) - {row["candidate_id"] for row in candidates}
+        if missing:
+            raise ValueError(
+                "nested_ensemble_members must name requested individual candidates. "
+                f"Unknown candidate IDs: {sorted(missing)}."
+            )
+        ensembles.append(
+            {
+                "candidate_id": "mixed_ensemble",
+                "backend_name": "ensemble",
+                "representation_name": "mixed",
+                "member_ids": member_ids,
+                "weighting": request.nested_ensemble_weighting,
+            }
+        )
+    for ensemble in ensembles:
+        ensemble["aggregation_strategy"] = (
+            "mean" if request.task_type == "regression" else "soft_vote"
+        )
+    return candidates, ensembles, excluded
 
 
 def describe_tabular_representations() -> Dict[str, Dict[str, Any]]:

@@ -15,6 +15,8 @@ contracts, `claude_science_v1`, typed training requests, and detached operation
 support. Never resume or list an old experiment automatically. Open only an
 explicit `experiment_id`; create one at the first scientific write.
 
+For a personalized experiment, start with `qsaria_preview_protocol`. Supply the question, endpoint, unit, task type, deployment setting, and any practices explicitly selected by the user. Include the proposed request to show the fit budget for the selected folds and trials. Revise the preview before fitting and pass the accepted `snapshot` as `protocol` to `qsaria_create_experiment`. A public literature query can use `qsaria_search_protocol_papers` when requested. Record accepted papers with their source, rationale, and limitations; only the resolved scientific settings configure the run.
+
 Use direct MCP reads for catalog and state inspection, skipping Report. For
 scientific work delegate one bounded mission at a time with
 `host.delegate(task=..., profile="QSARIA_ROLE", model="sonnet",
@@ -60,8 +62,7 @@ and canonical relative path, then save it with the native `save_artifacts`
 tool. Do not alter scientific values or treat this copy as canonical.
 
 Present the saved Qsaria report first, then a separate **Claude analysis**.
-External research occurs only after results exist and every external claim is
-cited. Disable use of Claude memory for experiment state; Qsaria files are the
+Cite external claims and distinguish accepted protocol rationale from measured results. Disable use of Claude memory for experiment state; Qsaria files are the
 only persistent scientific state.
 
 Use the handoff JSON Schema installed with this bundle as `HANDOFF_SCHEMA`.

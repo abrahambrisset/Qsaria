@@ -9,6 +9,18 @@ Run reproducible training from an explicit curated data contract. Do not search 
 
 Read [training-policy.md](references/training-policy.md), [validation-strategies.md](references/validation-strategies.md), [terminal-failures.md](references/terminal-failures.md), [scientific-invariants.md](../../contracts/scientific-invariants.md), and [handoff.schema.json](../../contracts/handoff.schema.json) before using tools.
 
+## Representation and ensemble choices
+
+Choose generated `mordred_2d` for 2D descriptors or `chemeleon_frozen` for
+fixed fingerprints. Use Chemprop with `backend.foundation_model="CheMeleon"`
+and `representation.kind="molecular_graph"` for end-to-end fine-tuning.
+Keep the frozen and fine-tuned results distinct. For explicit comparisons
+use `representation_names` and `chemprop_foundation_models` with `scratch`
+or `CheMeleon`. Preview fit counts and epochs before graph training.
+Use `nested_ensemble_members` for mixed candidate IDs from the preview.
+Keep equal weights unless the user wants learned weights, then set
+`nested_ensemble_weighting="inner_cv"` and report the weights by outer fold.
+
 ## Workflow
 
 1. Open the experiment and require the exact curated dataset artifact, curated SMILES column, target columns, and task type.
@@ -52,5 +64,20 @@ a metric, or put an optimization metric under `request.validation`.
 Never convert a failed training call into a different backend, split, seed, validation protocol, or method. Follow the terminal-failure reference.
 
 ## Return the handoff
+
+For a scikit-learn request, call `qsaria_training_train_qsar_model` with
+`backend.name="sklearn"` and the requested `backend.estimator` from
+`random_forest`, `svm`, `ridge`, or `dummy`. The `ridge` family uses Ridge
+regression or L2 logistic classification. In a benchmark, include `sklearn` in
+`backends` and specify the desired `sklearn_estimators`. For a requested nested
+ensemble, preselect the members in `nested_ensemble_estimators` and report the
+equal-weight mean or soft vote as reusing their held-out predictions. Apply
+training-range clipping to Ridge or SVM only when requested through
+`backend.clip_to_training_range` or the benchmark's `sklearn_clip_estimators`.
+Report affected row counts when clipping is active.
+
+For an evaluation-only nested CV run, hand the outer out-of-fold metrics,
+predictions, and fold manifest directly to Report. Registry handles a later
+deployment fit only when that fit produces a model.
 
 After scientific execution begins, build a fresh public envelope with `schema_version="1.0"`, `execution_mode="project_agent"`, and every required field from the shared schema. Never pass through a toolkit-returned `handoff` or `reporting_handoff` object; copy only its verified scientific facts into the new envelope. Set `agent=qsaria_training`, preserve exact artifact and model identifiers, metrics and gate facts, `requested_workflow`, `effective_workflow`, `contract_conformance`, and the recommended next action. Include the exact candidate manifest or registry payload reference when Registry must persist the result. Copy returned `reporting_handoff.report_facts` and `reporting_handoff.report_tables` into the handoff facts. Call `qsaria_record_handoff` exactly once, immediately before returning its normalized envelope to the coordinator. For a strict pre-execution request-schema rejection, return only the validation diagnostic and do not record a scientific handoff.

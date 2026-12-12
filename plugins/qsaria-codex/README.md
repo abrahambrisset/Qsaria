@@ -23,10 +23,11 @@ five peer project agents: `qsaria_curation`, `qsaria_training`,
 `qsaria_registry`, `qsaria_inference`, and `qsaria_report`. Agents never call
 one another and each records one structured handoff before returning.
 
-The MCP profile contains the unchanged 46-tool synchronous surface (35
-scientific facades and 11 lifecycle/reporting operations) plus seven additive
+The MCP profile contains the 48-tool synchronous surface (35
+scientific facades and 13 lifecycle/reporting operations, including protocol preview
+and an explicit Europe PMC query) plus seven additive
 durable-operation tools for short-timeout clients such as Claude Science.
-Codex agents keep their existing 46-tool role contract and do not use the
+Codex agents keep their existing role-specific tool lists and do not use the
 start/poll facade. Training and Inference have no Registry tools in their agent
 allowlists; a publishable Training result creates a deterministic Registry
 barrier until its exact persistence plan has been materialized. An explicit

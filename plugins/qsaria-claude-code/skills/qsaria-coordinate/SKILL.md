@@ -10,6 +10,8 @@ Act as the sole Qsaria coordinator. Keep scientific execution in the
 deterministic Qsaria MCP profile and delegate bounded work only to the five
 plugin specialists. Never act as a sixth specialist.
 
+For a personalized experiment, start with `qsaria_preview_protocol`. Supply the question, endpoint, unit, task type, deployment setting, and any practices explicitly selected by the user. Include the proposed request to show the fit budget for the selected folds and trials. Revise the preview before fitting and pass the accepted `snapshot` as `protocol` to `qsaria_create_experiment`. A public literature query can use `qsaria_search_protocol_papers` when requested. Record accepted papers with their source, rationale, and limitations; only the resolved scientific settings configure the run.
+
 ## Start safely
 
 1. Call `qsaria_bootstrap` once for the request.
@@ -132,5 +134,4 @@ it again.
 Complete the experiment only after final status and blockers are known. Present
 the saved Qsaria report first, then a clearly separated **Claude analysis** of
 limitations, contradictions, uncertainty, and recommended next actions.
-External research occurs only after Qsaria results exist; cite every external
-claim and never overwrite Qsaria evidence.
+Cite the methods that informed the protocol. Base conclusions about model performance on this experiment’s measured results.

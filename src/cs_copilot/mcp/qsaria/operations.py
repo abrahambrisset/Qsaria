@@ -22,7 +22,7 @@ from typing import TYPE_CHECKING, Any, Iterator, Literal
 
 from pydantic import BaseModel, TypeAdapter
 
-from .adapter import QsariaToolSpec, qsaria_public_signature
+from .adapter import QsariaToolSpec, apply_experiment_protocol, qsaria_public_signature
 from .contracts import json_safe, utc_now, validate_experiment_id
 
 if TYPE_CHECKING:
@@ -163,7 +163,16 @@ def _validated_json_arguments(
         if annotation is not signature.empty:
             value = TypeAdapter(annotation).validate_python(value)
         if isinstance(value, BaseModel):
-            value = value.model_dump(mode="json")
+            payload = value.model_dump(mode="json")
+            # Keep model discriminators when reloading detached requests. An
+            # omitted backend knob remains tunable, just as in synchronous calls.
+            backend = getattr(value, "backend", None)
+            if isinstance(backend, BaseModel):
+                payload["backend"] = {
+                    **backend.model_dump(mode="json", exclude_unset=True),
+                    "name": backend.name,
+                }
+            value = payload
         validated[name] = json_safe(value)
     return validated
 
@@ -444,7 +453,7 @@ class OperationManager:
         arguments: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         resolved_id = validate_experiment_id(experiment_id)
-        self.manager.get_experiment_state(resolved_id)
+        experiment = self.manager.get_experiment_state(resolved_id)
         specs = allowed_operation_specs(role)
         try:
             spec = specs[str(operation)]
@@ -459,6 +468,7 @@ class OperationManager:
         instance = spec.toolkit_factory()
         signature = qsaria_public_signature(spec, instance)
         try:
+            apply_experiment_protocol(spec, experiment, call_arguments)
             call_arguments = _validated_json_arguments(
                 signature,
                 experiment_id=resolved_id,

@@ -110,7 +110,7 @@ def test_qsaria_profile_exposes_only_its_deterministic_surface(qsaria_server):
     names = {tool.name for tool in qsaria_server._tool_manager.list_tools()}
     expected = {spec.mcp_name for spec in all_specs(profile="qsaria")}
 
-    assert len(expected) == 53
+    assert len(expected) == 55
     assert names == expected
     assert "qsaria_bootstrap" in names
     assert "qsaria_report_save" in names
@@ -145,6 +145,8 @@ def test_qsaria_annotations_do_not_label_state_indexing_as_read_only(qsaria_serv
 
     assert tools["qsaria_registry_list_catalog_models"].annotations.readOnlyHint is True
     assert tools["qsaria_get_experiment_state"].annotations.readOnlyHint is True
+    assert tools["qsaria_preview_protocol"].annotations.readOnlyHint is True
+    assert tools["qsaria_search_protocol_papers"].annotations.openWorldHint is True
     for name in {
         "qsaria_list_artifacts",
         "qsaria_get_artifact",

@@ -39,7 +39,7 @@ Codex, Claude Code, and Claude Science.
 ## What Qsaria can do
 
 - **Curate molecular datasets** by standardizing structures, validating targets, handling invalid compounds, and resolving duplicate measurements.
-- **Train QSAR models** with LightGBM, Chemprop, and TabICL.
+- **Train QSAR models** with scikit-learn, LightGBM, Chemprop, and TabICL.
 - **Support regression and classification workflows** through backend-appropriate scientific contracts.
 - **Compare models and representations** with reproducible benchmark workflows.
 - **Evaluate robustness** through multiple validation strategies, external evaluation, outlier analysis, Activity Cliffs, and applicability-domain analysis.
@@ -69,6 +69,7 @@ application and the external integrations.
 | Backend | Main approach |
 | --- | --- |
 | **LightGBM** | Tabular modelling with molecular descriptors, fingerprints, or precomputed features. |
+| **scikit-learn** | Random forest, SVM, Ridge regression, L2 logistic classification, and dummy baselines on molecular features. |
 | **Chemprop** | Message-passing neural networks operating on molecular graphs. |
 | **TabICL** | Tabular in-context learning for supported molecular datasets. |
 
@@ -79,12 +80,22 @@ explicit strategies for:
 
 - holdout validation;
 - repeated holdout;
-- cross-validation;
+- ordinary random K-fold CV, including repeats;
+- nested CV for scikit-learn, LightGBM and Chemprop with random or scaffold folds,
 - full-data training;
 - random, scaffold, and cluster-based splitting where supported.
 
-Training requests use strict typed contracts so unsupported or inconsistent
-configurations are rejected before an experiment is executed.
+Preview a proposed run to see how many model fits it requires. Five outer folds,
+three inner folds, and five candidate settings use **80 fits per estimator and representation**.
+The [validation and budget guide](docs/modeling-protocol.md#choose-validation-for-the-question-and-fit-budget)
+compares the cost and scientific purpose of each strategy.
+
+Use [Mordred 2D and CheMeleon](docs/modeling-protocol.md#choose-mordred-or-chemeleon)
+to compare named descriptors, frozen fingerprints and end-to-end graph
+fine-tuning. These options are opt-in. Nested ensembles can combine tabular
+and graph candidates with equal weights or weights learned from inner folds.
+The [scikit-learn example](docs/modeling-protocol.md#train-and-compare-scikit-learn-models)
+covers voting and optional training-range clipping.
 
 ### Scientific analysis
 
@@ -97,7 +108,7 @@ Depending on the model, task, and available data, Qsaria can produce:
 - applicability-domain estimates;
 - external evaluation results;
 - model and representation benchmarks;
-- ensemble predictions;
+- catalog ensembles using mean or median regression predictions, majority votes, or averaged class probabilities;
 - reusable model bundles and structured reports.
 
 ## Ways to use Qsaria
@@ -149,6 +160,14 @@ Open [http://localhost:8000](http://localhost:8000).
 
 Some Python modules and commands still use the historical `cs_copilot` and
 `cscopilot-*` names for compatibility with ChemSpace Copilot.
+
+## Personalized modeling protocols
+
+Before training, record the question, target column, unit, deployment setting, and
+primary metric. An optional protocol can select a random, scaffold, or cluster
+holdout, set a regression error tolerance, and choose guided or expert reporting.
+It can include practices explicitly selected from a personal or project file.
+Both report views use the same predictions. [Protocol and scorecard guide](docs/modeling-protocol.md)
 
 ## Containers
 

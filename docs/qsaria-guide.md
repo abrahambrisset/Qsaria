@@ -17,7 +17,7 @@ chemoinformatique et les workflows QSAR.
 Le sous-systeme QSAR est isole du reste de l'application. Il gere:
 
 - curation de datasets QSAR;
-- entrainement de modeles Chemprop, LightGBM et TabICL;
+- entrainement de modeles scikit-learn, Chemprop, LightGBM et TabICL;
 - benchmark explicite;
 - registre et catalogue de modeles;
 - inference avec modeles persistants;
@@ -314,7 +314,7 @@ Les outputs typiques d'un entrainement QSAR:
 
 - dataset cure;
 - rapport de curation JSON;
-- fichiers de features tabulaires si LightGBM ou TabICL;
+- fichiers de features tabulaires pour scikit-learn, LightGBM ou TabICL;
 - summary JSON d'entrainement;
 - predictions de test;
 - plots;
@@ -375,7 +375,7 @@ Prompt exemple:
 
 ### 7.2 Entrainement standard
 
-`standard_qsar` est l'unique protocole nomme. Il applique un split random
+`standard_qsar` est la stratégie de validation par défaut. Elle applique un partage aléatoire
 80/10/10. Chemprop utilise son graphe moleculaire, LightGBM utilise `rdkit_all`
 avec 50 essais Optuna/TPE par defaut, et TabICL utilise `rdkit_all`. L'analyse
 post-selection des outliers est executee lorsqu'elle est applicable.
@@ -394,9 +394,8 @@ Prompts:
 @qsaria Entraine un modele TabICL standard_qsar pour pEC50.
 ```
 
-Pour une demande generale d'entrainement, QSARIA doit utiliser
-`standard_qsar`. Il ne doit pas inventer de repeated holdout, scaffold, cluster
-ou cross-validation sans demande explicite.
+Pour une autre stratégie de validation, précisez le type de partage ou
+demandez un aperçu du protocole et de son coût avant l’entraînement.
 
 ### 7.3 Holdout personnalise
 
@@ -507,6 +506,12 @@ Representations avancees explicites:
 
 - `morgan_binary_count_rdkit_all`
 - `morgan_rdkit_all`
+- `mordred_2d` pour les descripteurs moléculaires 2D
+- `chemeleon_frozen` pour les empreintes du modèle préentraîné figé
+
+Pour ajuster aussi les poids de l’encodeur, choisir Chemprop avec
+`foundation_model="CheMeleon"`. Les [exemples du protocole](modeling-protocol.md#choose-mordred-or-chemeleon)
+couvrent le mode hors ligne, les coûts de calcul et les ensembles mixtes.
 
 Prompts:
 
@@ -543,6 +548,14 @@ Prompts:
 - force CPU par defaut dans ce projet pour eviter le temps perdu sur GPU
   LightGBM quand OpenCL n'est pas disponible.
 
+### Scikit-learn
+
+Avec `train_qsar_model`, choisir `backend.name="sklearn"` et un estimateur
+parmi `random_forest`, `svm`, `ridge` et `dummy`. Pour la classification,
+`ridge` utilise une régression logistique à pénalité L2. Le
+[guide du protocole](modeling-protocol.md#train-and-compare-scikit-learn-models)
+donne des exemples de requêtes et de budgets.
+
 ### TabICL
 
 - entree: dataset tabulaire;
@@ -554,7 +567,7 @@ Prompts:
 
 - backend de prediction seulement;
 - combine des modeles catalogues;
-- fournit une incertitude simple via desaccord entre composants.
+- agrège les prédictions par moyenne ou médiane en régression, par vote majoritaire ou par moyenne des probabilités en classification.
 
 ## 10. Gouvernance des modeles
 
@@ -581,20 +594,27 @@ Regle pratique:
 - un modele existant meilleur dans le catalogue n'empeche pas de persister un
   nouveau run comme `workflow_demo`.
 
-## 11. Ce qui n'est pas actif actuellement
+## 11. Choisir une stratégie de validation
 
-Cross-validation et nested cross-validation ne sont pas le chemin actif. Elles
-ont ete retirees du workflow courant en attendant une implementation propre
-basee sur scikit-learn.
+- `standard_qsar` et `holdout` évaluent le modèle sur un seul partage.
+  `repeated_holdout` permet d’observer la variation des scores en répétant
+  un partage aléatoire, par squelette moléculaire ou par groupe de similarité.
+- `cross_validation` distribue les observations de développement entre des
+  plis aléatoires. Le protocole peut réserver un jeu de test indépendant et
+  réentraîner le modèle sur les données de développement.
+- `nested_cv` évalue LightGBM, scikit-learn ou Chemprop sur une cible, avec des plis aléatoires ou par
+  squelette. La recherche d’hyperparamètres se déroule dans les plis internes.
+  L’entraînement direct et le benchmark utilisent par défaut cinq plis externes,
+  trois plis internes et cinq essais par pli externe. Il faut ainsi 80
+  entraînements par représentation, y compris les cinq réentraînements servant
+  à évaluer les gagnants sur les plis externes. Une demande explicite de
+  50 essais porte ce coût à 755 entraînements par représentation.
+- `full_train` entraîne une configuration fixée sur toutes les lignes fournies.
+  Il faut des données étiquetées indépendantes pour évaluer ce modèle. Après
+  une validation imbriquée, prévoir cet entraînement séparément pour le déploiement.
 
-Le vocabulaire de validation actuellement supporte:
-
-- `holdout`
-- `repeated_holdout`
-- `split_family`: `random`, `scaffold`, `cluster`
-- `split_sizes`: `[train, validation, test]`
-- `n_repeats`
-- `selection_metric`
+Le [guide du protocole de modélisation](modeling-protocol.md#choose-validation-for-the-question-and-fit-budget)
+détaille les budgets et leur calcul pour chaque stratégie.
 
 ## 12. Exemples de prompts utiles
 

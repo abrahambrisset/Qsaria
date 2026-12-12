@@ -189,6 +189,7 @@ def materialize_chemprop_inputs(
     split_label: str,
     seed: int | None,
     allow_empty_test: bool = False,
+    standardize_structures: bool = False,
 ) -> Dict[str, Any]:
     """Write Chemprop-clean CSV and native splits-file aligned to that CSV."""
     source_path = Path(source_csv).expanduser()
@@ -210,6 +211,17 @@ def materialize_chemprop_inputs(
             )
 
     clean = df[required_columns].copy()
+    if standardize_structures:
+        from cs_copilot.tools.chemistry.standardize import standardize_smiles_column
+
+        for column in smiles_columns:
+            standardize_smiles_column(clean, column)
+            failed = clean[column].isna()
+            if failed.any():
+                raise InvalidPredictionInputError(
+                    f"Cannot standardize CheMeleon SMILES in {column!r} at rows "
+                    f"{clean.index[failed][:5].tolist()}."
+                )
     class_metadata: Dict[str, Any] = {}
     if task.task_type == "regression":
         for column in target_columns:
@@ -290,6 +302,7 @@ def materialize_chemprop_inputs(
         "chemprop_training_input_csv": str(training_csv),
         "chemprop_splits_file": str(splits_file),
         "smiles_columns": smiles_columns,
+        **({"standardized_smiles": True} if standardize_structures else {}),
         "target_columns": target_columns,
         "task_type": task.task_type,
         "row_count": int(len(clean)),

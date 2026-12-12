@@ -351,6 +351,37 @@ def test_training_v2_handoff_normalizes_facts_and_limits_tables_to_three():
     assert tables["final_test_comparison"]["markdown"].count("outlier_filtered") == 3
 
 
+def test_nested_cv_report_uses_pooled_outer_predictions_and_preserves_budget():
+    metrics = {"n": 90, "mae": 0.6, "bias": -0.1, "rmse": 0.8}
+    result = {
+        "backend_name": "lightgbm",
+        "task_type": "regression",
+        "target_columns": ["logS"],
+        "validation_strategy_type": "nested_cv",
+        "metrics": {"outer_oof": metrics},
+        "nested_cv": {
+            "n_outer_folds": 3,
+            "n_inner_folds": 2,
+            "n_fits": 15,
+            "n_rows": 90,
+            "outer_oof_metrics": metrics,
+            "fold_manifest_path": "folds.json",
+            "outer_oof_predictions_path": "oof.csv",
+            "outer_fold_metrics_path": "scores.csv",
+        },
+        "workflow": {"fit_budget": {"estimated_fits": 15}},
+    }
+    report = build_training_reporting_handoff(result)
+    facts = report["report_facts"]
+    assert facts["evaluation"]["heading_key"] == "nested_cv_outer_fold_results"
+    assert facts["training_protocol"]["fit_budget"] == {"estimated_fits": 15}
+    assert facts["validation_studies"]["nested_cv"]["outer_oof_metrics"] == metrics
+    assert facts["artifacts"]["outer_oof_predictions_path"] == "oof.csv"
+    assert "0.6" in facts["scorecards"]["outer_oof"]
+    assert "pooled outer-fold predictions" in report["evaluation_metrics_markdown"]
+    assert "test final réservé" not in report["training_protocol_summary"]
+
+
 def test_training_v2_handoff_marks_cv_without_outer_test_as_internal():
     handoff = build_training_reporting_handoff(
         {
@@ -666,3 +697,34 @@ def test_common_compaction_handles_prediction_results():
     assert "feature_columns" not in compact
     assert compact["feature_columns_count"] == 64
     assert compact["applicability_domain"]["feature_count"] == 2048
+
+
+def test_tolerance_uses_corresponding_artifact_and_experience_only_changes_explanation(tmp_path):
+    import pandas as pd
+
+    from cs_copilot.tools.prediction.qsar_reporting import (
+        apply_regression_tolerance,
+        render_scorecard,
+    )
+
+    path = tmp_path / "held_out.csv"
+    pd.DataFrame({"y_true": [1.0, 2.0, float("nan")], "y_pred": [0.5, 3.0, 8.0]}).to_csv(
+        path, index=False
+    )
+    result = {"metrics": {"validation": {"rmse": 10}}, "test_predictions_path": str(path)}
+    apply_regression_tolerance(result, target="logS", tolerance=0.5)
+    assert result["metrics"]["validation"] == {"rmse": 10}
+    metrics = result["metrics"]["test"]
+    assert (
+        metrics["within_tolerance"] == 0.5
+        and metrics["scored_count"] == 2
+        and metrics["eligible_count"] == 3
+    )
+    assert metrics["bias"] == 0.25
+    expert = render_scorecard(
+        metrics, task_type="regression", split="test", unit="logS", experience="expert"
+    )
+    guided = render_scorecard(
+        metrics, task_type="regression", split="test", unit="logS", experience="guided"
+    )
+    assert "50.0%" in expert and "2 / 3" in expert and guided.startswith(expert)

@@ -25,12 +25,49 @@ class ExperimentFacade:
 
         return self.manager.bootstrap()
 
+    def preview_protocol(
+        self,
+        fields: dict[str, Any],
+        practices: list[dict[str, Any]] | None = None,
+        previous_snapshot: dict[str, Any] | None = None,
+        request: dict[str, Any] | None = None,
+        benchmark: bool = False,
+    ) -> dict[str, Any]:
+        """Resolve explicit fields and selected practices without creating an experiment."""
+
+        from cs_copilot.tools.prediction.modeling_protocol import (
+            replay_protocol,
+            revise_protocol,
+        )
+        from cs_copilot.tools.prediction.protocol_execution import (
+            preview_modeling_protocol,
+            preview_protocol_snapshot,
+        )
+
+        if previous_snapshot is None:
+            return preview_modeling_protocol(fields, practices, request, benchmark)
+        if practices:
+            raise ValueError("A revision reuses the practices recorded in the previous snapshot.")
+        snapshot = replay_protocol(previous_snapshot)
+        if fields:
+            snapshot = revise_protocol(snapshot, fields)
+        return preview_protocol_snapshot(snapshot, request, benchmark)
+
+    def search_protocol_papers(self, query: str, limit: int = 5) -> dict[str, Any]:
+        """Send an explicit bibliographic query to Europe PMC for proposal evidence."""
+
+        from cs_copilot.tools.prediction.protocol_literature import search_papers
+
+        return search_papers(query, limit=limit)
+
     def create(
         self,
         user_request: str,
         report_language: str = "fr",
         metadata: Mapping[str, Any] | None = None,
         experiment_id: str | None = None,
+        protocol: dict[str, Any] | None = None,
+        practices: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         """Create a new persistent Qsaria experiment."""
 
@@ -39,6 +76,8 @@ class ExperimentFacade:
             report_language=report_language,
             metadata=metadata,
             experiment_id=experiment_id,
+            protocol=protocol,
+            practices=practices,
         )
 
     def open(self, experiment_id: str) -> dict[str, Any]:

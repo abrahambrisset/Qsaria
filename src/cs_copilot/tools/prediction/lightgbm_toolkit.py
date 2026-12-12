@@ -81,8 +81,8 @@ from .training_orchestration import (
     build_applicability_domain_for_training,
     build_cross_validation_artifacts,
     build_training_plots_if_possible,
+    classification_metrics_from_prediction_frame,
     collect_training_bundle_files,
-    compute_classification_metrics,
     compute_regression_metrics,
     materialize_primary_protocol_artifacts,
     normalize_json_list_argument,
@@ -1439,11 +1439,13 @@ class LightGBMToolkit(Toolkit):
                             selected["y_true"],
                             selected["y_pred"],
                             target_column=task.target_columns[0],
+                            absolute_error_tolerance=base_args.get("absolute_error_tolerance"),
                         )
                     else:
-                        metrics_by_subset[subset] = compute_classification_metrics(
-                            selected["y_true"],
-                            selected["y_pred"],
+                        metrics_by_subset[subset] = classification_metrics_from_prediction_frame(
+                            selected,
+                            true_column="y_true",
+                            prediction_column="y_pred",
                             class_labels=candidate.get("class_labels") or None,
                             target_column=task.target_columns[0],
                         )
@@ -1591,6 +1593,7 @@ class LightGBMToolkit(Toolkit):
                 "backend_split_type": split_run["backend_split_type"],
                 "seed": split_run["seed"],
                 "metrics": {"validation": selection_metrics},
+                "selection_split_payload": split_payload,
                 "selection_validation": {
                     "metrics": best_trial.get("metrics") or {},
                     "diagnostics": best_trial.get("diagnostics") or {},
@@ -1768,6 +1771,7 @@ class LightGBMToolkit(Toolkit):
                 "config_path": root_artifacts.get("config_path") or final_run.get("config_path"),
                 "splits_path": root_artifacts.get("splits_path") or final_run.get("splits_path"),
                 "metrics": final_metrics,
+                "selection_split_payload": split_payload,
                 "selection_validation": {
                     "metrics": best_trial.get("metrics") or {},
                     "diagnostics": best_trial.get("diagnostics") or {},
@@ -1858,9 +1862,12 @@ class LightGBMToolkit(Toolkit):
             feature_columns,
             argument_name="feature_columns",
         )
-        normalized_categorical_feature_columns = self._normalize_json_list_argument(
-            categorical_feature_columns,
-            argument_name="categorical_feature_columns",
+        normalized_categorical_feature_columns = (
+            self._normalize_json_list_argument(
+                categorical_feature_columns,
+                argument_name="categorical_feature_columns",
+            )
+            or []
         )
         normalized_split_sizes = self._normalize_json_list_argument(
             split_sizes,
@@ -2507,6 +2514,10 @@ class LightGBMToolkit(Toolkit):
             cross_validation_artifacts = build_cross_validation_artifacts(
                 split_results=split_results,
                 output_dir=root_output_path / "cross_validation",
+                task_type=task.task_type,
+                absolute_error_tolerance=training_policy["resolved_parameters"].get(
+                    "absolute_error_tolerance"
+                ),
                 target_column=target_column,
             )
         if is_cv_protocol and protocol_policy.get("final_refit", True):
@@ -2617,6 +2628,7 @@ class LightGBMToolkit(Toolkit):
                         normalized_categorical_feature_columns or []
                     ),
                     "random_state": int(split_result.get("seed") or 0),
+                    "split_type": split_result["backend_split_type"],
                     "validation_protocol": protocol_policy["protocol"],
                     "early_stopping_rounds": 0,
                     "deterministic": True,
@@ -2671,6 +2683,19 @@ class LightGBMToolkit(Toolkit):
                         f"{safe_slug(str(split_result.get('strategy_label') or 'holdout'))}_"
                         f"{variant.get('variant_id')}"
                     )
+                    run = variant.get("run")
+                    if run is not None:
+                        # Refit results come directly from the backend. Retain the
+                        # parent split, but give each fit its own label and AD files.
+                        run.update(
+                            strategy=split_result["strategy"],
+                            strategy_family=split_result["strategy_family"],
+                            strategy_label=variant["variant_id"],
+                            backend_split_type=split_result["backend_split_type"],
+                            seed=split_result["seed"],
+                            repeat_index=split_result.get("repeat_index"),
+                            output_dir=str(run_output / run["outlier_variant"]),
+                        )
                     outlier_model_variants.append(variant)
             if outlier_model_variants:
                 outlier_study["status"] = "completed"
