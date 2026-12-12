@@ -112,6 +112,27 @@ def _agent_storage_path(path: str | Path) -> str:
     return raw
 
 
+def _prepare_feature_base(
+    train_csv: str, features_dir: Path, smiles_column: str, target_columns: list[str]
+) -> tuple[pd.DataFrame, str]:
+    """Keep original SMILES for consistent split assignments across representations."""
+    with S3.open(_agent_storage_path(train_csv), "r") as fh:
+        source = pd.read_csv(fh)
+    column = resolve_smiles_column_name(source, smiles_column)
+    missing = [target for target in target_columns if target not in source]
+    if missing:
+        raise ValueError(f"Missing target columns: {missing}")
+    if set(target_columns) & {column, "smiles", QSAR_ROW_ID_COLUMN}:
+        raise ValueError("Target columns must be distinct from molecular identities and row IDs.")
+    base = source[[column, *target_columns]].rename(columns={column: "smiles"})
+    base.insert(0, QSAR_ROW_ID_COLUMN, range(len(base)))
+    features_dir.mkdir(parents=True, exist_ok=True)
+    destination = features_dir / f"{Path(train_csv).stem}_feature_base.csv"
+    with S3.open(str(destination), "w") as fh:
+        base.to_csv(fh, index=False)
+    return base, str(destination)
+
+
 def _feature_columns_from_csv(path: str, target_columns: List[str]) -> List[str]:
     with S3.open(_agent_storage_path(path), "r") as fh:
         columns = list(pd.read_csv(fh, nrows=0).columns)
@@ -291,6 +312,8 @@ def _compact_feature_preparation(feature_preparation: Dict[str, Any]) -> Dict[st
             "cache_hits",
             "cache_misses",
             "feature_count",
+            "generator_recipe",
+            "diagnostics",
         )
         if feature_preparation.get(key) is not None
     } | {"durations": _compact_feature_preparation_durations(feature_preparation)}
@@ -540,6 +563,9 @@ def _compact_training_tool_result(result: Dict[str, Any]) -> Dict[str, Any]:
         "runtime",
         "workflow",
         "backend_name",
+        "foundation_model",
+        "foundation_checkpoint_sha256",
+        "generator_recipe",
         "estimator",
         "task_type",
         "representation_name",
@@ -1021,21 +1047,9 @@ class QSARTrainingToolkit(Toolkit):
         cache_root.mkdir(parents=True, exist_ok=True)
 
         step_started_at = time.monotonic()
-        with S3.open(_agent_storage_path(train_csv), "r") as fh:
-            source_df = pd.read_csv(fh)
-        resolved_smiles_column = resolve_smiles_column_name(source_df, smiles_column)
-        missing_targets = [column for column in target_columns if column not in source_df.columns]
-        if missing_targets:
-            raise ValueError(f"Missing target columns: {missing_targets}")
-        normalized_df = source_df.copy()
-        if resolved_smiles_column != "smiles":
-            normalized_df["smiles"] = normalized_df[resolved_smiles_column]
-            normalized_df = normalized_df.drop(columns=[resolved_smiles_column])
-        normalized_df[QSAR_ROW_ID_COLUMN] = range(len(normalized_df))
-        normalized_csv = features_dir / f"{Path(train_csv).stem}_feature_base.csv"
-        with S3.open(str(normalized_csv), "w") as fh:
-            normalized_df[[QSAR_ROW_ID_COLUMN, "smiles", *target_columns]].to_csv(fh, index=False)
-        base_csv_for_features = str(normalized_csv)
+        normalized_df, base_csv_for_features = _prepare_feature_base(
+            train_csv, features_dir, smiles_column, target_columns
+        )
         feature_smiles_column = "smiles"
         duration_steps.append(
             {
@@ -1066,7 +1080,12 @@ class QSARTrainingToolkit(Toolkit):
             output_csv = cache_root / f"{component_name}_{cache_key}.csv"
             metadata_path = cache_root / f"{component_name}_{cache_key}.json"
             cached = _read_json_if_exists(metadata_path)
-            if cached and cached.get("cache_key") == cache_key and _storage_path_exists(output_csv):
+            if (
+                cached
+                and cached.get("cache_key") == cache_key
+                and _storage_path_exists(output_csv)
+                and (not spec.generator or cached.get("sha256") == _hash_file(str(output_csv)))
+            ):
                 return {
                     "cache_key": cache_key,
                     "output_csv": str(output_csv),
@@ -1091,12 +1110,62 @@ class QSARTrainingToolkit(Toolkit):
                     "cache_key": component["cache_key"],
                     "cache_status": "generated",
                     "key_payload": component["key_payload"],
+                    **({"sha256": _hash_file(component["output_csv"])} if spec.generator else {}),
                     "result": result,
                 },
             )
 
         feature_csvs: List[str] = []
         component_records: List[Dict[str, Any]] = []
+
+        generator_metadata = {}
+        if spec.generator:
+            from .advanced_features import feature_recipe, feature_schema_digest, generate_features
+
+            recipe = feature_recipe(spec.generator)
+            component = component_from_cache(
+                component_name=spec.generator, generator_payload={"generator_recipe": recipe}
+            )
+            step_started_at = time.monotonic()
+            if component["cache_status"] == "generated":
+                molecules = standardize_smiles_column(normalized_df[["smiles"]].copy(), "smiles")
+                frame = generate_features(spec.generator, molecules["smiles"].tolist())
+                schema = feature_schema_digest(frame.columns)
+                if len(frame.columns) != recipe["feature_count"] or (
+                    recipe.get("schema_sha256") and schema != recipe["schema_sha256"]
+                ):
+                    raise ValueError("Generated feature schema differs from its ordered recipe.")
+                if (
+                    not frame.index.equals(normalized_df.index)
+                    or frame.columns.intersection(normalized_df.columns).size
+                ):
+                    raise ValueError(
+                        "Generated features must preserve source rows and use distinct column names."
+                    )
+                result = {
+                    "output_csv": component["output_csv"],
+                    "diagnostics": frame.attrs.get("diagnostics", {}),
+                }
+                frame.insert(0, QSAR_ROW_ID_COLUMN, normalized_df[QSAR_ROW_ID_COLUMN])
+                with S3.open(component["output_csv"], "w") as fh:
+                    frame.to_csv(fh, index=False)
+                persist_component_cache(component, result)
+            else:
+                result = component["result"]
+            generator_metadata = {"generator_recipe": recipe, "diagnostics": result["diagnostics"]}
+            component_records.append(component)
+            feature_csvs.append(component["output_csv"])
+            duration_steps.append(
+                {
+                    "step": spec.generator,
+                    "duration_seconds": round(time.monotonic() - step_started_at, 3),
+                    "num_features": recipe["feature_count"],
+                    "cache_status": component["cache_status"],
+                    "cache_hit": component["cache_status"] == "reused_from_cache",
+                    "cache_key": component["cache_key"],
+                    "output_csv": component["output_csv"],
+                }
+            )
 
         if spec.use_morgan_binary:
             component = component_from_cache(
@@ -1259,6 +1328,10 @@ class QSARTrainingToolkit(Toolkit):
             cached_tabular
             and cached_tabular.get("cache_key") == tabular_cache_key
             and _storage_path_exists(tabular_output_csv)
+            and (
+                not spec.generator
+                or cached_tabular.get("sha256") == _hash_file(str(tabular_output_csv))
+            )
         ):
             tabular_cache_status = "reused_from_cache"
             tabular = cached_tabular.get("result") or {"output_csv": str(tabular_output_csv)}
@@ -1293,6 +1366,7 @@ class QSARTrainingToolkit(Toolkit):
                     "cache_key": tabular_cache_key,
                     "cache_status": "generated",
                     "key_payload": tabular_key_payload,
+                    **({"sha256": _hash_file(str(tabular_output_csv))} if spec.generator else {}),
                     "result": tabular,
                 },
             )
@@ -1318,6 +1392,7 @@ class QSARTrainingToolkit(Toolkit):
         cache_misses = [step for step in duration_steps if step.get("cache_hit") is False]
         feature_preparation = {
             "mode": "generated_tabular_features",
+            **generator_metadata,
             "representation_name": representation_name,
             "representation_display_name": spec.display_name,
             "input_csv": train_csv,
@@ -1411,6 +1486,8 @@ class QSARTrainingToolkit(Toolkit):
                         "unit",
                         "absolute_error_tolerance",
                         "scorecard_presentation",
+                        "foundation_model",
+                        "foundation_checkpoint_sha256",
                         "estimator",
                         "clip_to_training_range",
                         "feature_clipping",
@@ -1450,6 +1527,15 @@ class QSARTrainingToolkit(Toolkit):
             },
             "inference_profile": {
                 "representation_name": result.get("representation_name"),
+                **{
+                    k: result[k]
+                    for k in (
+                        "foundation_model",
+                        "foundation_checkpoint_sha256",
+                        "generator_recipe",
+                    )
+                    if k in result
+                },
                 **({"estimator": result["estimator"]} if backend_name == "sklearn" else {}),
                 **(
                     {"clip_to_training_range": True} if result.get("clip_to_training_range") else {}
@@ -1624,6 +1710,9 @@ class QSARTrainingToolkit(Toolkit):
         output_dir: str,
         bundle_dir: Optional[str] = None,
         agent: Optional[Agent] = None,
+        *,
+        feature_cache_dir: Optional[str] = None,
+        capture_inner_oof: bool = False,
     ) -> Dict[str, Any]:
         """Train a QSAR model from the strict public training contract."""
         if isinstance(request, dict):
@@ -1693,7 +1782,9 @@ class QSARTrainingToolkit(Toolkit):
         requested_resolved_parameters["training_profile"] = compute_profile
         requested_resolved_parameters["allow_heavy_compute"] = request.compute.allow_heavy_compute
         requested_resolved_parameters["feature_cache_dir"] = str(
-            (Path(output_dir).expanduser().resolve() / "feature_cache")
+            Path(feature_cache_dir).expanduser().resolve()
+            if feature_cache_dir
+            else Path(output_dir).expanduser().resolve() / "feature_cache"
         )
         requested_resolved_parameters["feature_n_jobs"] = _resolve_feature_n_jobs()
         requested_resolved_parameters["validation_protocol"] = validation_protocol
@@ -1718,7 +1809,7 @@ class QSARTrainingToolkit(Toolkit):
         backend_resolved_parameters.pop("feature_cache_dir", None)
         backend_resolved_parameters.pop("feature_n_jobs", None)
 
-        if normalized_backend == "chemprop":
+        if normalized_backend == "chemprop" and not nested_cv:
             if requested_validation_strategy is not None:
                 requested_resolved_parameters["validation_strategy"] = requested_validation_strategy
             chemprop_kwargs = {"bundle_path": bundle_path} if bundle_path else {}
@@ -1747,10 +1838,25 @@ class QSARTrainingToolkit(Toolkit):
             result["backend_name"] = "chemprop"
             result.setdefault("representation_name", "molecular_graph")
             result["candidate_train_csv"] = train_csv
-        elif normalized_backend in {"lightgbm", "tabicl", "sklearn"}:
+        elif normalized_backend in {"lightgbm", "tabicl", "sklearn", "chemprop"}:
             working_train_csv = train_csv
             resolved_representation = representation_name
-            if not normalized_feature_columns:
+            if normalized_backend == "chemprop":
+                _, working_train_csv = _prepare_feature_base(
+                    train_csv,
+                    Path(output_dir).expanduser().resolve() / "features",
+                    smiles_column,
+                    normalized_target_columns,
+                )
+                normalized_feature_columns = []
+                feature_preparation = {
+                    "mode": "molecular_graph",
+                    "representation_name": representation_name,
+                    "input_csv": train_csv,
+                    "prepared_train_csv": working_train_csv,
+                    "durations": {"steps": []},
+                }
+            elif not normalized_feature_columns:
                 resolved_representation = (
                     resolved_representation
                     or default_tabular_representation_for_protocol(
@@ -1790,6 +1896,12 @@ class QSARTrainingToolkit(Toolkit):
                     request=request,
                     output_dir=output_dir,
                     feature_columns=normalized_feature_columns,
+                    **(
+                        {"generator_recipe": feature_preparation["generator_recipe"]}
+                        if feature_preparation.get("generator_recipe")
+                        else {}
+                    ),
+                    **({"capture_inner_oof": True} if capture_inner_oof else {}),
                 )
                 # Keep the enriched summary next to this run's immutable fold artifacts.
                 run_dir = Path(result["nested_cv"]["fold_manifest_path"]).parent
@@ -1874,9 +1986,17 @@ class QSARTrainingToolkit(Toolkit):
             result["candidate_train_csv"] = working_train_csv
             result["feature_columns"] = list(normalized_feature_columns or [])
             result["feature_preparation"] = feature_preparation
+            if feature_preparation.get("generator_recipe"):
+                result["generator_recipe"] = feature_preparation["generator_recipe"]
             result["feature_preparation_durations"] = feature_preparation["durations"]
         else:
             raise ValueError(f"Unsupported training backend {normalized_backend!r}.")
+
+        if normalized_backend == "chemprop" and request.backend.foundation_model:
+            from .advanced_features import CHEMELEON_SHA256
+
+            result["foundation_model"] = request.backend.foundation_model
+            result["foundation_checkpoint_sha256"] = CHEMELEON_SHA256
 
         resolved_plan = ResolvedTrainingPlan(
             requested_contract=request,

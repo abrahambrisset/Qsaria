@@ -23,6 +23,7 @@ from cs_copilot.tools.activity_cliffs import ACTIVITY_CLIFF_ANNOTATION_PREFIX
 from cs_copilot.tools.chemistry.standardize import resolve_smiles_column_name
 from cs_copilot.tools.features.molecular_feature_toolkit import MolecularFeatureToolkit
 
+from .applicability_domain import advanced_representation_name, prepare_advanced_features
 from .backend import (
     BackendNotAvailableError,
     InvalidPredictionInputError,
@@ -428,6 +429,8 @@ class LightGBMBackend(PredictionBackend):
         model_record: PredictionModelRecord,
         feature_columns: List[str],
     ) -> pd.DataFrame:
+        if advanced_representation_name(model_record):
+            return prepare_advanced_features(df, model_record, feature_columns)
         representation_name = (
             (model_record.inference_profile or {}).get("representation_name")
             or (model_record.training_data_summary or {}).get("representation_name")
@@ -511,6 +514,12 @@ class LightGBMBackend(PredictionBackend):
     def _is_gpu_runtime_unavailable(self, exc: Exception) -> bool:
         message = str(exc).lower()
         return "no opencl device found" in message or "opencl" in message
+
+    def accepts_precomputed_input(
+        self, model_record: PredictionModelRecord, source_df: pd.DataFrame
+    ) -> bool:
+        columns = model_record.inference_profile.get("feature_columns")
+        return bool(columns) and all(column in source_df for column in columns)
 
     def predict_from_csv(
         self,

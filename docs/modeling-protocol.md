@@ -57,7 +57,9 @@ For a benchmark, use a benchmark request such as `{"backends":["lightgbm"]}`
 and add `--benchmark` to the bind command. The protocol supplies the target,
 task, split, primary metric, and tolerance. Existing explicit target columns and
 task types must agree. Scikit-learn and LightGBM tuning use the selected metric across the
-validation rows. Chemprop retains its native validation-loss tuning objective.
+validation rows. Ordinary Chemprop tuning uses native validation loss. In
+nested CV, Chemprop selects head settings by the protocol metric on the
+inner folds.
 The campaign compares candidates using the declared development metric on the
 same validation rows in every fold. It leaves the recommendation empty when
 the leading scores tie, the evidence is incomplete, or the scored rows differ.
@@ -120,7 +122,7 @@ reduces the number of settings compared. Fewer outer folds change the amount
 of training data in each assessment. Freeze these choices before examining
 outer scores.
 
-Nested CV supports one target per run with LightGBM or scikit-learn and either
+Nested CV supports one target per run with LightGBM, scikit-learn or Chemprop and either
 random or scaffold folds. Direct training and benchmark campaigns both default to **five search
 trials per outer fold and representation** when tuning at least one parameter.
 Set `tuning.n_trials` on a direct request or `nested_search_trials` on a
@@ -153,6 +155,115 @@ data. A new search over that full development set costs its own inner folds
 and candidate fits. If you choose among representations after seeing outer
 scores, assess that choice on a fresh external set before reporting its
 generalization performance.
+
+## Choose Mordred or CheMeleon
+
+The existing prediction extra installs Mordred Community and Chemprop. Use
+`uv sync --extra prediction` in a source checkout. Existing automatic
+tabular campaigns continue to compare RDKit and Morgan features.
+
+| Goal | Request | Computation |
+|---|---|---|
+| Named molecular descriptors | `representation={"kind":"generated","name":"mordred_2d"}` | 1,613 2D descriptors with the locked Mordred Community version. No conformers required. |
+| Reuse a graph fingerprint across tabular estimators | `representation={"kind":"generated","name":"chemeleon_frozen"}` | 2,048 values from the pretrained encoder using V2 atom features and mean pooling. CPU batches of 64 molecules. |
+| Adapt the encoder to the endpoint | `backend={"name":"chemprop","foundation_model":"CheMeleon"}` and `representation={"kind":"molecular_graph"}` | Each fit starts with fresh pretrained encoder weights and a new prediction head. Both learn from the fitting rows. |
+
+Mordred and frozen fingerprints work with scikit-learn, LightGBM and
+TabICL. Qsaria caches raw features and preserves the ordered schema and
+generator versions for prediction. A missing Mordred value can be expected
+when a molecule lacks a relevant structural group. The generator preserves
+these values as NaN. Scikit-learn fits the imputer on training rows and
+scales SVM and Ridge inputs there. LightGBM supports missing values
+directly. Applicability-domain calculations use training medians for
+Mordred. Inspect the feature diagnostics before interpreting a model.
+
+CheMeleon learned to predict molecular descriptors during pretraining.
+You only need SMILES for the graph encoder. The first use downloads the
+[authors’ weights](https://zenodo.org/records/15460715) to
+`~/.chemprop/chemeleon_mp.pt`. For offline operation, place the file there
+and set `QSARIA_OFFLINE=1`. Qsaria checks SHA-256
+`c376624d3407204e780a0ed13a9ac097cc9bb1c13ef89cdbc633c1715c183651`.
+A mismatched file stops the run. The [published study](https://doi.org/10.1021/acs.jcim.6c01546)
+evaluated end-to-end fine-tuning. Report frozen fingerprints separately.
+
+For a fixed end-to-end model use this `model.json` with the protocol commands
+above. A suitable starting point for classification is a three-way holdout
+with validation for early stopping. For nested CV choose the epoch budget
+before fitting. Epoch counts are fixed throughout nested evaluation, and
+outer-fold labels never drive early stopping.
+
+```json
+{
+  "backend": {"name":"chemprop", "foundation_model":"CheMeleon", "epochs":15},
+  "representation": {"kind":"molecular_graph"},
+  "tuning": {"enabled":false},
+  "outlier_analysis": {"enabled":false}
+}
+```
+
+The pretrained encoder determines message-passing depth, width and dropout.
+When tuning a nested graph model, select `ffn_hidden_dim` or `ffn_num_layers`
+for the prediction head. Nested graph runs use one model per fit on one
+device, with no replicates or worker subprocesses. Check the preview before
+scheduling neural fits. A full-data deployment fit is separate from the
+nested evaluation.
+
+### Compare fixed features and fine-tuning in one campaign
+
+Use `examples/prediction/mordred_chemeleon.json` as the `request` for
+`qsaria_benchmark_benchmark_qsar_models` on a dataset with `smiles` and
+`logS` columns and enough distinct scaffolds. For a protocol-bound
+benchmark, supply the endpoint, task, metric and validation through the
+protocol and keep only the model choices in the request. The example uses
+24 total fits, including 12 neural fits. The short runs and single search
+trial are intended for checking the workflow.
+
+```json
+{
+  "task_type": "regression",
+  "target_columns": ["logS"],
+  "validation": {"kind":"nested_cv","split_family":"scaffold","n_outer_folds":2,"n_inner_folds":2,"seed":42},
+  "selection_metric": "rmse",
+  "backends": ["sklearn","chemprop"],
+  "sklearn_estimators": ["ridge"],
+  "sklearn_clip_estimators": ["ridge"],
+  "representation_names": ["mordred_2d","chemeleon_frozen"],
+  "chemprop_foundation_models": ["scratch","CheMeleon"],
+  "chemprop_epochs": 3,
+  "nested_search_trials": 1,
+  "nested_ensemble_members": [
+    "sklearn_ridge_mordred_2d",
+    "sklearn_ridge_chemeleon_frozen",
+    "chemprop_default",
+    "chemprop_chemeleon"
+  ],
+  "nested_ensemble_weighting": "inner_cv"
+}
+```
+
+The preview separates tabular fits, neural fits and reusable feature tables.
+For each new table it estimates raw bytes per molecule before file encoding
+or training. Multiply by the row count to estimate array size. Peak memory
+also depends on the learner and batch size. The CUDA check describes the
+machine running the preview.
+
+An explicit `representation_names` list replaces automatic tabular variants.
+Specify `chemprop_foundation_models` to opt into graph fits in a nested
+benchmark. Outside nested CV, explicit graph variants use fixed settings.
+Use the preview's individual candidate IDs for `nested_ensemble_members`.
+You can also include LightGBM. A missing member or inconsistent split
+invalidates the ensemble.
+
+The default weighting is `equal`. With `inner_cv`, each member provides
+held-out inner predictions for its selected trial. Qsaria starts with an
+equal-weight reference and compares up to 20 greedy additions with
+replacement, retaining the best weights by the selected metric. An
+individual member may receive zero weight. Each outer fold uses only
+its own training partition for this choice. The ensemble averages
+regression predictions or class probabilities. Inspect
+`weights_by_outer_fold` and the fold manifest. This evaluation reuses
+existing fits. Deployment requires a new selection on the full development
+set and a separate fit of the selected members.
 
 ## Train and compare scikit-learn models
 

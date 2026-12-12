@@ -47,7 +47,9 @@ def bind_training_request(
     """Apply the frozen split and scoring policy. Tabular HPO uses all validation rows."""
     data = protocol_training_fields(snapshot, request)
     bound = QsariaTrainingRequest.model_validate(data)
-    if bound.backend.name in {"lightgbm", "sklearn"} and bound.tuning.enabled:
+    if bound.tuning.enabled and (
+        bound.backend.name in {"lightgbm", "sklearn"} or bound.validation.kind == "nested_cv"
+    ):
         data["tuning"] = {
             **bound.tuning.model_dump(),
             "objective": {
@@ -89,57 +91,35 @@ def bind_benchmark_request(
 
 def _benchmark_budget(request: QsariaBenchmarkRequest) -> dict:
     from .hyperparameter_tuning import describe_backend_hyperparameters
-    from .tabular_representations import (
-        sklearn_benchmark_candidates,
-        sklearn_nested_ensembles,
-        tabular_candidates_for_backend,
-    )
-    from .validation_budget import estimate_validation_budget
+    from .tabular_representations import benchmark_plan
+    from .validation_budget import add_representation_budget, estimate_validation_budget
 
     nested = request.validation.kind == "nested_cv"
     include_sklearn = "sklearn" in request.backends
-    if not nested and not include_sklearn:
+    detailed = bool(
+        include_sklearn
+        or request.representation_names
+        or request.chemprop_foundation_models
+        or request.chemprop_epochs
+        or request.nested_ensemble_members
+        or request.tabicl_candidate_variants
+    )
+    if not nested and not detailed:
         return estimate_validation_budget(request.validation)
 
     trials = request.nested_search_trials or DEFAULT_NESTED_SEARCH_TRIALS
     budget = estimate_validation_budget(
         request.validation, candidate_count=trials if nested else None
     )
-    candidates = []
-    for backend in request.backends:
-        if backend == "sklearn":
-            candidates.extend(
-                sklearn_benchmark_candidates(
-                    request.sklearn_estimators,
-                    include_candidate_variants=request.include_candidate_variants,
-                    clip_estimators=request.sklearn_clip_estimators,
-                )
-            )
-        elif backend == "lightgbm" or (backend == "tabicl" and not nested):
-            candidates.extend(
-                tabular_candidates_for_backend(
-                    backend,
-                    representation_names=(
-                        request.tabicl_candidate_variants if backend == "tabicl" else None
-                    ),
-                    single_default_protocol=(
-                        None if request.include_candidate_variants else "standard_qsar"
-                    ),
-                )
-            )
-        elif backend == "chemprop" and not nested:
-            candidates.append(
-                {
-                    "backend_name": backend,
-                    "candidate_id": "chemprop_default",
-                    "representation_name": "molecular_graph",
-                }
-            )
-
+    candidates, ensembles, unsupported = benchmark_plan(request)
     rows = []
     for candidate in candidates:
         backend = candidate["backend_name"]
-        if candidate.get("estimator") == "dummy" or backend == "tabicl":
+        if (
+            candidate.get("estimator") == "dummy"
+            or backend == "tabicl"
+            or candidate.get("fixed_configuration")
+        ):
             count = 1
         elif nested:
             count = trials
@@ -155,22 +135,20 @@ def _benchmark_budget(request: QsariaBenchmarkRequest) -> dict:
                 ),
             }
         )
-    for ensemble in sklearn_nested_ensembles(
-        request.nested_ensemble_estimators,
-        include_candidate_variants=request.include_candidate_variants,
-    ):
+    for ensemble in ensembles:
         rows.append(
             {
                 **ensemble,
                 "candidate_count": 0,
                 "estimated_fits": 0,
-                "formula": "reuse outer-fold predictions",
-                "aggregation_strategy": (
-                    "mean" if request.task_type == "regression" else "soft_vote"
+                "formula": (
+                    "reuse inner and outer predictions"
+                    if ensemble.get("weighting") == "inner_cv"
+                    else "reuse outer-fold predictions"
                 ),
             }
         )
-    if include_sklearn:
+    if detailed:
         # A mixed campaign may evaluate a fixed baseline beside tuned candidates.
         # Expose a single per-candidate estimate only when all candidates share it.
         profiles = {(row["formula"], row["candidate_count"]) for row in rows}
@@ -179,33 +157,50 @@ def _benchmark_budget(request: QsariaBenchmarkRequest) -> dict:
         else:
             budget = estimate_validation_budget(request.validation)
     budget.update(
-        representations=list(dict.fromkeys(row["representation_name"] for row in rows)),
+        representations=list(dict.fromkeys(row["representation_name"] for row in candidates)),
         campaign_estimated_fits=sum(row["estimated_fits"] for row in rows),
     )
-    if include_sklearn:
+    if detailed:
         budget["candidate_budgets"] = rows
-        budget["assumptions"] = (
-            "Counts the planned model fits assuming each requested backend is available. "
-            "Random forest trees and SVC probability calibration add work within a pipeline fit."
-        )
+        budget["assumptions"] = "Counts planned fits assuming each requested backend is available."
+        if include_sklearn:
+            budget[
+                "assumptions"
+            ] += " Random forest trees and SVC probability calibration add work within a pipeline fit."
         if request.sklearn_clip_estimators:
             budget["assumptions"] += (
                 " Training-range clipping applies to "
                 + ", ".join(request.sklearn_clip_estimators)
                 + " within each fit."
             )
-        if not nested and len(request.backends) > 1:
+        if any(row["backend_name"] == "chemprop" for row in rows):
+            budget["graph_fits"] = sum(
+                row["estimated_fits"] for row in rows if row["backend_name"] == "chemprop"
+            )
+            epochs = request.chemprop_epochs or 50
+            duration = "exactly" if nested else "up to"
+            budget["assumptions"] += (
+                f" Includes {budget['graph_fits']} neural fits with {duration} "
+                f"{epochs} {'epoch' if epochs == 1 else 'epochs'} each."
+            )
+        if (
+            request.representation_names
+            or request.chemprop_foundation_models
+            or request.chemprop_epochs
+        ):
+            budget["tabular_fits"] = budget["campaign_estimated_fits"] - budget.get("graph_fits", 0)
+            add_representation_budget(budget, budget["representations"])
+        if request.nested_ensemble_weighting == "inner_cv":
+            budget["assumptions"] += " Ensemble weights are learned on inner-fold predictions."
+        if not nested and any(row["backend_name"] != "sklearn" for row in rows):
             budget["assumptions"] += (
                 " Legacy backend counts are core fit equivalents. Backend-specific refits, "
                 "outlier variants and ensembles can add work."
             )
-    excluded = [
-        backend for backend in request.backends if nested and backend not in {"lightgbm", "sklearn"}
-    ]
-    if excluded:
-        budget["excluded_backends"] = excluded
-        names = ", ".join(excluded)
-        budget["assumptions"] += f" Nested evaluation excludes {names} (0 fits)."
+    if unsupported:
+        budget["excluded_backends"] = list(unsupported)
+        for name, reason in unsupported.items():
+            budget["assumptions"] += f" Excludes {name} (0 fits). {reason}"
     return budget
 
 

@@ -24,6 +24,8 @@ TaskType = Literal["regression", "classification", "multiclass_classification"]
 SklearnEstimatorName = Literal["random_forest", "svm", "ridge", "dummy"]
 ProtocolMetric = Literal["rmse", "mae", "r2", "balanced_accuracy", "f1_macro"]
 RepresentationName = Literal[
+    "mordred_2d",
+    "chemeleon_frozen",
     "rdkit_all",
     "morgan_only",
     "morgan_count_only",
@@ -334,7 +336,7 @@ def validate_tuning_objective_compatibility(
 ) -> None:
     """Validate one canonical tuning objective before scientific execution."""
 
-    if backend_name in {"lightgbm", "sklearn"}:
+    if backend_name in {"lightgbm", "sklearn", "nested_chemprop"}:
         if backend_name == "sklearn" and subset != "all":
             raise ValueError("scikit-learn tuning requires objective.subset='all'.")
         metric_directions = (
@@ -344,7 +346,11 @@ def validate_tuning_objective_compatibility(
         )
         expected_direction = metric_directions.get(metric)
         if expected_direction is None:
-            display = "LightGBM" if backend_name == "lightgbm" else "scikit-learn"
+            display = {
+                "lightgbm": "LightGBM",
+                "sklearn": "scikit-learn",
+                "nested_chemprop": "nested Chemprop",
+            }[backend_name]
             raise ValueError(
                 f"Metric `{metric}` is not compatible with {display} {task_type} tuning."
             )
@@ -551,13 +557,30 @@ class SklearnConfig(StrictContract):
             )
 
 
-class ChempropConfig(StrictContract):
-    name: Literal["chemprop"] = "chemprop"
+CHEMELEON_HEAD_PARAMETERS = ("ffn_hidden_dim", "ffn_num_layers")
+
+
+class ChempropEncoderConfig(StrictContract):
+    foundation_model: Optional[Literal["CheMeleon"]] = None
     depth: Optional[int] = Field(default=None, ge=1)
     message_hidden_dim: Optional[int] = Field(default=None, ge=1)
+    dropout: Optional[float] = Field(default=None, ge=0.0, lt=1.0)
+
+    @model_validator(mode="after")
+    def _compatible_encoder(self):
+        if self.foundation_model and any(
+            value is not None for value in (self.depth, self.message_hidden_dim, self.dropout)
+        ):
+            raise ValueError(
+                "CheMeleon supplies the encoder depth, message_hidden_dim and dropout."
+            )
+        return self
+
+
+class ChempropConfig(ChempropEncoderConfig):
+    name: Literal["chemprop"] = "chemprop"
     ffn_hidden_dim: Optional[int] = Field(default=None, ge=1)
     ffn_num_layers: Optional[int] = Field(default=None, ge=1)
-    dropout: Optional[float] = Field(default=None, ge=0.0, lt=1.0)
     epochs: int = Field(default=50, ge=1)
     batch_size: int = Field(default=32, ge=1)
     num_replicates: int = Field(default=1, ge=1)
@@ -629,6 +652,30 @@ class TrainingRequestBase(StrictContract):
 
     @model_validator(mode="before")
     @classmethod
+    def _foundation_tuning_defaults(cls, raw):
+        if not isinstance(raw, dict):
+            return raw
+        backend = raw.get("backend")
+        foundation = (
+            backend.get("foundation_model")
+            if isinstance(backend, dict)
+            else getattr(backend, "foundation_model", None)
+        )
+        if foundation != "CheMeleon":
+            return raw
+        tuning = raw.get("tuning", {})
+        if isinstance(tuning, TuningConfig):
+            tuning = tuning.model_dump(exclude_unset=True)
+        if (
+            isinstance(tuning, dict)
+            and tuning.get("enabled", True)
+            and tuning.get("parameters") is None
+        ):
+            return {**raw, "tuning": {**tuning, "parameters": list(CHEMELEON_HEAD_PARAMETERS)}}
+        return raw
+
+    @model_validator(mode="before")
+    @classmethod
     def _evaluation_defaults(cls, raw):
         if not isinstance(raw, dict):
             return raw
@@ -664,7 +711,7 @@ class TrainingRequestBase(StrictContract):
                 else DEFAULT_SKLEARN_SEARCH_TRIALS
             )
             tuning = {"n_trials": trials, **tuning}
-            if sklearn and isinstance(tuning.get("objective"), dict):
+            if (sklearn or kind == "nested_cv") and isinstance(tuning.get("objective"), dict):
                 tuning["objective"] = {"subset": "all", **tuning["objective"]}
         return {
             "outlier_analysis": {"enabled": False},
@@ -725,8 +772,32 @@ class QsariaTrainingRequest(TrainingRequestBase):
                 raise ValueError("The fixed dummy baseline requires tuning.enabled=false.")
         nested = isinstance(self.validation, NestedCVValidation)
         if nested:
-            if backend_name not in {"lightgbm", "sklearn"}:
-                raise ValueError("Nested CV currently supports LightGBM and scikit-learn.")
+            if backend_name not in {"lightgbm", "sklearn", "chemprop"}:
+                raise ValueError("Nested CV supports LightGBM, scikit-learn and Chemprop.")
+            if isinstance(self.backend, ChempropConfig):
+                graph = self.backend
+                if graph.num_replicates != 1 or graph.ensemble_size != 1:
+                    raise ValueError("Nested Chemprop requires one model per fit.")
+                if graph.devices not in (None, 1) or graph.num_workers != 0:
+                    raise ValueError("Nested Chemprop uses one device and num_workers=0.")
+                if graph.patience is not None or graph.tracking_metric != "val_loss":
+                    raise ValueError("Nested Chemprop uses fixed epochs without early stopping.")
+                ranges = (
+                    self.tuning.search_space.model_dump(exclude={"backend"}, exclude_none=True)
+                    if self.tuning.search_space is not None
+                    else {}
+                )
+                search = set(self.tuning.parameters or []) | ranges.keys()
+                if search - set(CHEMELEON_HEAD_PARAMETERS):
+                    raise ValueError(
+                        "Nested Chemprop tunes only ffn_hidden_dim and ffn_num_layers."
+                    )
+                if ranges.keys() & graph.model_dump(exclude_none=True).keys():
+                    raise ValueError("Cannot search a fixed Chemprop head parameter.")
+                if any(r["low"] < 1 or r.get("log") for r in ranges.values()):
+                    raise ValueError(
+                        "Nested Chemprop head dimensions require positive linear ranges."
+                    )
             if len(self.target_columns) != 1:
                 raise ValueError("Nested CV requires one target column.")
             if self.tuning.objective is not None and self.tuning.objective.subset != "all":
@@ -779,6 +850,8 @@ class QsariaTrainingRequest(TrainingRequestBase):
             },
             "tabicl": set(),
         }[backend_name]
+        if isinstance(self.backend, ChempropConfig) and self.backend.foundation_model:
+            allowed_tuning_parameters = set(CHEMELEON_HEAD_PARAMETERS)
         unknown = sorted(set(self.tuning.parameters or []) - allowed_tuning_parameters)
         if unknown:
             raise ValueError(f"Unsupported {backend_name} tuning parameters: " + ", ".join(unknown))
@@ -821,7 +894,7 @@ class QsariaTrainingRequest(TrainingRequestBase):
         compatible_engines = {
             "sklearn": {None, "optuna_tpe"},
             "lightgbm": {None, "optuna_tpe", "optuna_tpe_multivariate"},
-            "chemprop": {None, "chemprop_hpopt_hyperopt"},
+            "chemprop": {None, "optuna_tpe"} if nested else {None, "chemprop_hpopt_hyperopt"},
             "tabicl": {None},
         }[backend_name]
         if self.tuning.engine not in compatible_engines:
@@ -830,7 +903,9 @@ class QsariaTrainingRequest(TrainingRequestBase):
             )
         if self.tuning.objective is not None:
             validate_tuning_objective_compatibility(
-                backend_name=backend_name,
+                backend_name=(
+                    "nested_chemprop" if nested and backend_name == "chemprop" else backend_name
+                ),
                 task_type=self.task_type,
                 metric=self.tuning.objective.metric,
                 direction=self.tuning.objective.direction,
@@ -940,6 +1015,22 @@ class QsariaBenchmarkRequest(StrictContract):
         default_factory=list,
         description="Preselect at least two scikit-learn candidates for a mean or soft vote on matching outer folds, per representation.",
     )
+    representation_names: Optional[List[RepresentationName]] = Field(
+        default=None,
+        min_length=1,
+        description="Explicit tabular representations, including opt-in mordred_2d and chemeleon_frozen. Overrides automatic candidate variants.",
+    )
+    chemprop_foundation_models: Optional[List[Literal["scratch", "CheMeleon"]]] = Field(
+        default=None,
+        min_length=1,
+        description="Graph candidates. Explicit selection opts into neural training in nested campaigns.",
+    )
+    chemprop_epochs: Optional[int] = Field(default=None, ge=1)
+    nested_ensemble_members: List[str] = Field(
+        default_factory=list,
+        description="Two or more candidate IDs from the preview for a mixed nested ensemble.",
+    )
+    nested_ensemble_weighting: Literal["equal", "inner_cv"] = "equal"
     include_candidate_variants: bool = True
     tabicl_candidate_variants: List[RepresentationName] = Field(default_factory=list)
     validation: ValidationConfig = Field(default_factory=StandardQsarValidation)
@@ -961,6 +1052,35 @@ class QsariaBenchmarkRequest(StrictContract):
                 raise ValueError(
                     "A scikit-learn benchmark requires development validation rows. Use a three-way repeated holdout."
                 )
+        for field in (
+            "representation_names",
+            "chemprop_foundation_models",
+            "nested_ensemble_members",
+        ):
+            values = getattr(self, field) or []
+            if len(set(values)) != len(values):
+                raise ValueError(f"{field} requires unique entries.")
+        if self.representation_names and not set(self.backends) & {"sklearn", "lightgbm", "tabicl"}:
+            raise ValueError("representation_names requires a tabular backend.")
+        if (
+            self.chemprop_foundation_models or self.chemprop_epochs
+        ) and "chemprop" not in self.backends:
+            raise ValueError("Graph settings require chemprop in backends.")
+        if (
+            self.validation.kind == "nested_cv"
+            and self.chemprop_epochs
+            and not self.chemprop_foundation_models
+        ):
+            raise ValueError("Specify chemprop_foundation_models to opt into nested graph fits.")
+        if self.nested_ensemble_members:
+            if self.validation.kind != "nested_cv" or len(self.nested_ensemble_members) < 2:
+                raise ValueError(
+                    "nested_ensemble_members requires nested_cv and at least two candidate IDs."
+                )
+            if any(not member.strip() for member in self.nested_ensemble_members):
+                raise ValueError("Empty ensemble candidate ID.")
+        elif self.nested_ensemble_weighting != "equal":
+            raise ValueError("inner_cv weighting requires nested_ensemble_members.")
         if len(set(self.sklearn_estimators)) != len(self.sklearn_estimators):
             raise ValueError("scikit-learn benchmark estimators must be unique.")
         for name in ("sklearn_clip_estimators", "nested_ensemble_estimators"):
@@ -1122,13 +1242,10 @@ class LightGBMRunRequest(BackendRunBase):
     refit_on_train_validation: bool = False
 
 
-class ChempropRunRequest(BackendRunBase):
+class ChempropRunRequest(BackendRunBase, ChempropEncoderConfig):
     backend: Literal["chemprop"] = "chemprop"
-    depth: Optional[int] = Field(default=None, ge=1)
-    message_hidden_dim: Optional[int] = Field(default=None, ge=1)
     ffn_hidden_dim: Optional[int] = Field(default=None, ge=1)
     ffn_num_layers: Optional[int] = Field(default=None, ge=1)
-    dropout: Optional[float] = Field(default=None, ge=0.0, lt=1.0)
     epochs: Optional[int] = Field(default=None, ge=1)
     batch_size: Optional[int] = Field(default=None, ge=1)
     num_replicates: Optional[int] = Field(default=None, ge=1)

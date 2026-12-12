@@ -178,8 +178,8 @@ def test_typed_nested_training_defaults_describe_the_actual_evaluation():
     for changes, reason in (
         ({"target_columns": ["logS", "logP"]}, "one target"),
         (
-            {"backend": {"name": "chemprop"}, "representation": {"kind": "molecular_graph"}},
-            "LightGBM and scikit-learn",
+            {"backend": {"name": "tabicl"}, "tuning": {"enabled": False}},
+            "LightGBM, scikit-learn and Chemprop",
         ),
         ({"backend": {"name": "lightgbm", "early_stopping_rounds": 3}}, "early_stopping_rounds"),
         ({"outlier_analysis": {"enabled": True}}, "outlier_analysis"),

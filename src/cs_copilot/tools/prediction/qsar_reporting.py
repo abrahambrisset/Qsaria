@@ -1373,6 +1373,20 @@ def _training_report_facts(result: Mapping[str, Any], *, metrics_status: str) ->
                 **({"estimator": result["estimator"]} if result.get("estimator") else {}),
                 "task_type": result.get("task_type"),
                 "representation": result.get("representation_name"),
+                **{
+                    key: result[key]
+                    for key in (
+                        "foundation_model",
+                        "foundation_checkpoint_sha256",
+                        "generator_recipe",
+                    )
+                    if key in result
+                },
+                **(
+                    {"feature_diagnostics": result["feature_preparation"]["diagnostics"]}
+                    if (result.get("feature_preparation") or {}).get("diagnostics")
+                    else {}
+                ),
                 "validation_protocol": protocol,
                 "validation_strategy_type": result.get("validation_strategy_type"),
                 "validation_strategy": result.get("validation_strategy"),
@@ -1463,6 +1477,13 @@ def build_training_reporting_handoff(result: Mapping[str, Any]) -> Dict[str, Any
             f"train={result.get('effective_train_count')}, "
             f"validation={result.get('validation_count')}, "
             f"test={result.get('test_count')}"
+        )
+    if result.get("foundation_model"):
+        protocol_lines.append(f"- Fine-tuned {result['foundation_model']} with a new task head.")
+    if result.get("generator_recipe"):
+        recipe = result["generator_recipe"]
+        protocol_lines.append(
+            f"- Generated {recipe['feature_count']} features using {recipe['name']}."
         )
     tuning = result.get("hyperparameter_tuning") or {}
     nested = _mapping(result.get("nested_cv"))

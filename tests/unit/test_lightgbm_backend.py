@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from pathlib import Path
 from types import SimpleNamespace
 
 import pandas as pd
@@ -12,7 +13,9 @@ from cs_copilot.tools.prediction.backend import (
     PredictionTaskSpec,
 )
 from cs_copilot.tools.prediction.lightgbm_backend import LightGBMBackend
+from cs_copilot.tools.prediction.lightgbm_toolkit import LightGBMToolkit
 from cs_copilot.tools.prediction.qsar_contracts import build_backend_run_request
+from cs_copilot.tools.prediction.session_state import get_prediction_state
 
 
 class PickleableFakeClassifier:
@@ -175,6 +178,46 @@ def test_lightgbm_binary_classification_roundtrip_with_text_labels(tmp_path, mon
     )
     backend.predict_from_csv(str(train_csv), record, str(prediction_csv))
     assert "positive_probability" in pd.read_csv(prediction_csv).columns
+
+
+def test_holdout_outlier_refits_keep_split_metadata_and_distinct_domains(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    backend = LightGBMBackend()
+    monkeypatch.setattr(backend, "_ensure_available", lambda: None)
+    monkeypatch.setattr(backend, "_import_lightgbm", _fake_classifier_module)
+    source = tmp_path / "train.csv"
+    # Deliberately reverse the fake classifier's labels to exercise both refits.
+    pd.DataFrame({"x": [1, 0] * 20, "active": ["inactive", "active"] * 20}).to_csv(
+        source, index=False
+    )
+    agent = SimpleNamespace(session_state={})
+    result = LightGBMToolkit(backend=backend).train_lightgbm_model(
+        train_csv=str(source),
+        output_dir=str(tmp_path / "model"),
+        task_type="classification",
+        target_columns=["active"],
+        feature_columns=["x"],
+        validation_strategy={
+            "type": "holdout",
+            "split_family": "random",
+            "split_sizes": [0.6, 0.2, 0.2],
+            "seed": 42,
+        },
+        hyperparameter_tuning={"enabled": False},
+        outlier_analysis={"enabled": True},
+        applicability_domain_methods=["bounding_box"],
+        agent=agent,
+    )
+    runs = result["split_results"]
+    logged = get_prediction_state(agent)["training_runs"][-1]["split_runs"]
+    assert {r["outlier_variant"] for r in runs} == {"baseline", "outlier_filtered"}
+    assert len({r["applicability_domain"]["manifest_path"] for r in runs}) == 2
+    assert len({r["label"] for r in logged}) == 2
+    for run, entry in zip(runs, logged, strict=True):
+        assert entry["label"] == run["strategy_label"]
+        assert entry["strategy_family"] == "random"
+        assert entry["seed"] == 42
+        assert Path(entry["output_dir"]) == Path(run["model_path"]).parent.parent
 
 
 def test_lightgbm_multiclass_classification_roundtrip(tmp_path, monkeypatch):

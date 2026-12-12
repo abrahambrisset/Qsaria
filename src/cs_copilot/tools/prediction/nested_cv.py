@@ -1,4 +1,4 @@
-"""Nested evaluation of a tabular QSAR training procedure on a prepared molecular table."""
+"""Nested evaluation of tabular and graph QSAR models on a prepared molecular table."""
 
 from __future__ import annotations
 
@@ -19,7 +19,9 @@ from cs_copilot.storage import S3
 
 from .backend import PredictionModelRecord, PredictionTaskSpec
 from .hyperparameter_tuning import OptunaTuningAdapter, TuningConfig, normalize_tuning_config
+from .inner_ensemble import member_predictions, select_inner_weights
 from .lightgbm_backend import LightGBMBackend
+from .nested_graph import GraphHeadTuningAdapter, graph_predictions, resolve_graph_tuning
 from .prediction_rows import ROW_ID, align_rows
 from .qsar_contracts import (
     TUNING_METRIC_DIRECTIONS,
@@ -34,7 +36,6 @@ from .qsar_splitters import build_nested_cv_split_payloads
 from .sklearn_backend import CLIPPED_FEATURE_COUNT, SklearnBackend, clipping_summary
 from .training_orchestration import (
     classification_metrics_from_prediction_frame,
-    classification_probabilities_from_frame,
     classification_probability_columns,
     compute_regression_metrics,
     is_classification_task,
@@ -73,9 +74,13 @@ def _score(
 
 
 def _write_nested_artifacts(
-    folder: Path, oof: pd.DataFrame, outer_metrics: list[dict], manifest: dict
+    folder: Path,
+    oof: pd.DataFrame,
+    outer_metrics: list[dict],
+    manifest: dict,
+    inner_oof: pd.DataFrame | None = None,
 ) -> dict[str, str]:
-    """Publish the three related artifacts atomically, preserving earlier runs."""
+    """Publish the related artifacts atomically, preserving earlier runs."""
     folder.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=folder) as staging:
         scratch = Path(staging)
@@ -87,6 +92,12 @@ def _write_nested_artifacts(
             "fold_manifest_path": "fold_manifest.json",
         }
         oof.to_csv(artifacts / names["outer_oof_predictions_path"], index=False)
+        if inner_oof is not None:
+            names["inner_oof_predictions_path"] = "inner_oof_predictions.csv"
+            inner_path = artifacts / names["inner_oof_predictions_path"]
+            inner_oof.to_csv(inner_path, index=False)
+            with inner_path.open("rb") as handle:
+                manifest["inner_oof_sha256"] = hashlib.file_digest(handle, "sha256").hexdigest()
         pd.DataFrame(outer_metrics).to_csv(
             artifacts / names["outer_fold_metrics_path"], index=False
         )
@@ -105,31 +116,16 @@ def _write_nested_artifacts(
 
 
 def _aggregate_outer_predictions(
-    frames: Sequence[pd.DataFrame], labels: list | None
+    frames: Sequence[pd.DataFrame], labels: list | None, weights: Sequence[float] | None = None
 ) -> pd.DataFrame:
-    """Average predeclared members on validated source-row and fold assignments."""
+    """Combine aligned predictions using weights fixed before outer scoring."""
     oof = frames[0][["outer_fold", "source_row_index", "y_true"]].copy()
+    matrices = [member_predictions(frame, labels) for frame in frames]
+    averaged = np.average(matrices, axis=0, weights=weights)
     if labels is None:
-        oof["y_pred"] = np.mean([frame["y_pred"].to_numpy(dtype=float) for frame in frames], axis=0)
+        oof["y_pred"] = averaged
         return oof
 
-    matrices = []
-    for frame in frames:
-        probabilities = classification_probabilities_from_frame(frame, labels)
-        if probabilities is None:
-            raise ValueError(
-                "Soft voting requires probabilities for every class from every member."
-            )
-        matrix = probabilities.to_numpy(dtype=float)
-        if (
-            not np.isfinite(matrix).all()
-            or (matrix < 0).any()
-            or (matrix > 1).any()
-            or not np.allclose(matrix.sum(axis=1), 1.0, atol=1e-6, rtol=0)
-        ):
-            raise ValueError("Invalid member probabilities for soft voting.")
-        matrices.append(matrix)
-    averaged = np.mean(matrices, axis=0)
     oof["y_pred"] = [labels[i] for i in averaged.argmax(axis=1)]
     oof[classification_probability_columns(labels)] = averaged
     if len(labels) == 2:
@@ -146,7 +142,7 @@ def evaluate_nested_ensemble(
     metric: str,
     folder: Path,
 ) -> dict:
-    """Score an equal-weight ensemble without training or selecting on the outer labels."""
+    """Score fixed or inner-selected weights without refitting the member models."""
     missing = [member for member in candidate["member_ids"] if member not in verified_members]
     if missing:
         raise ValueError("Missing verified outer predictions for " + ", ".join(missing))
@@ -162,7 +158,23 @@ def evaluate_nested_ensemble(
         if is_classification_task(request.task_type)
         else None
     )
-    oof = _aggregate_outer_predictions(frames, labels)
+    selection = {}
+    weighting = candidate.get("weighting", "equal")
+    if weighting == "inner_cv":
+        selection = select_inner_weights(members, frames[0], validation, labels, metric)
+        combined = []
+        for fold, choice in selection.items():
+            weights = [choice["weights"][key] for key in candidate["member_ids"]]
+            combined.append(
+                _aggregate_outer_predictions(
+                    [frame[frame["outer_fold"] == fold] for frame in frames], labels, weights
+                )
+            )
+        oof = pd.concat(combined, ignore_index=True).sort_values("source_row_index")
+    elif weighting == "equal":
+        oof = _aggregate_outer_predictions(frames, labels)
+    else:
+        raise ValueError("Unknown nested ensemble weighting.")
     pooled = _score(oof, request, labels)
     score = pooled.get(metric)
     if score is None or not math.isfinite(score):
@@ -171,7 +183,13 @@ def evaluate_nested_ensemble(
     folds = []
     for fold, rows in oof.groupby("outer_fold"):
         outer_metrics.append({"outer_fold": int(fold), **_score(rows, request, labels)})
-        folds.append({"outer_fold": int(fold), "test": rows["source_row_index"].tolist()})
+        folds.append(
+            {
+                "outer_fold": int(fold),
+                "test": rows["source_row_index"].tolist(),
+                **selection.get(int(fold), {}),
+            }
+        )
     details = {
         "n_rows": len(oof),
         "n_fits": 0,
@@ -182,6 +200,11 @@ def evaluate_nested_ensemble(
         "outer_fold_assignment_digest": next(iter(digests)),
         "selection_score": score,
     }
+    if selection:
+        details["weights_by_outer_fold"] = {
+            str(fold): choice["weights"] for fold, choice in selection.items()
+        }
+        details["weight_selection"] = "greedy_with_replacement_pooled_inner_oof"
     manifest = {
         **candidate,
         **details,
@@ -196,7 +219,11 @@ def evaluate_nested_ensemble(
         "members": [
             {
                 "candidate_id": member["candidate_id"],
-                "weight": 1 / len(members),
+                **(
+                    {"inner_oof_predictions_path": member["inner_oof_predictions_path"]}
+                    if selection
+                    else {"weight": 1 / len(members)}
+                ),
                 "outer_oof_predictions_path": member["outer_oof_predictions_path"],
                 "fold_manifest_path": member.get("fold_manifest_path"),
             }
@@ -221,6 +248,19 @@ def _fit_predict(
     scratch: Path,
 ) -> tuple[pd.DataFrame, list | None]:
     """Keep held-out features and labels away from fitting, including category encoders."""
+    if backend_name == "chemprop":
+        smiles = data[task.smiles_columns[0]]
+        scored, labels = graph_predictions(
+            train_smiles=smiles.iloc[train].tolist(),
+            train_target=data[target].iloc[train],
+            predict_smiles=smiles.iloc[evaluate].tolist(),
+            task_type=task.task_type,
+            params=params,
+            seed=seed,
+        )
+        scored.insert(0, "source_row_index", data[ROW_ID].iloc[evaluate].to_numpy())
+        scored["y_true"] = data[target].iloc[evaluate].to_numpy()
+        return scored, labels
     with tempfile.TemporaryDirectory(dir=scratch) as temporary:
         folder = Path(temporary)
         training_csv, input_csv, output_csv = (
@@ -274,7 +314,7 @@ def _fit_predict(
 def resolve_tabular_tuning(
     request: QsariaTrainingRequest, seed: int
 ) -> tuple[dict[str, str], dict[str, Any], TuningConfig | None]:
-    """Resolve the objective, fixed choices and trial space for one tabular estimator."""
+    """Resolve the shared fold objective, fixed choices and estimator-specific trial space."""
     metric = "balanced_accuracy" if is_classification_task(request.task_type) else "rmse"
     if request.scorecard_presentation:
         metric = request.scorecard_presentation.metric
@@ -294,6 +334,8 @@ def resolve_tabular_tuning(
         objective=objective, seed=request.tuning.seed if request.tuning.seed is not None else seed
     )
     explicit = request.backend.model_dump(exclude_unset=True, exclude_none=True)
+    if request.backend.name == "chemprop":
+        return resolve_graph_tuning(raw, explicit, objective)
     if request.backend.name == "sklearn":
         tunable = sklearn_tuning_parameters(
             request.backend.estimator, request.task_type, request.backend.kernel
@@ -318,6 +360,8 @@ def run_nested_cv(
     request: QsariaTrainingRequest,
     output_dir: str,
     feature_columns: Sequence[str],
+    capture_inner_oof: bool = False,
+    generator_recipe: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Evaluate inner-fold selection and train-only preprocessing on each untouched outer fold."""
     validation = request.validation
@@ -325,8 +369,9 @@ def run_nested_cv(
     if not isinstance(validation, NestedCVValidation) or backend_name not in {
         "lightgbm",
         "sklearn",
+        "chemprop",
     }:
-        raise ValueError("Nested CV requires a LightGBM or scikit-learn nested_cv request.")
+        raise ValueError("Nested CV requires a LightGBM, scikit-learn or Chemprop request.")
     if len(request.target_columns) != 1:
         raise ValueError("Nested CV supports one target column.")
     if backend_name == "lightgbm" and request.backend.early_stopping_rounds:
@@ -337,7 +382,10 @@ def run_nested_cv(
         raise ValueError("Nested CV does not support activity-cliff feedback.")
     seed = validation.seed if validation.seed is not None else 42
     objective, fixed, config = resolve_tabular_tuning(request, seed)
-    if backend_name == "sklearn":
+    graph = backend_name == "chemprop"
+    if graph:
+        params = request.backend.model_dump(exclude_none=True, exclude={"name"})
+    elif backend_name == "sklearn":
         params = request.backend.model_dump(exclude_none=True, exclude_unset=True, exclude={"name"})
         params["estimator"] = request.backend.estimator
     else:
@@ -345,12 +393,14 @@ def run_nested_cv(
         if request.backend.device != "auto":
             params["device_type"] = request.backend.device
     target = request.target_columns[0]
-    generated = request.representation.kind == "generated"
+    generated = request.representation.kind in {"generated", "molecular_graph"}
     smiles_column = "smiles" if generated else request.smiles_column
     if target in {ROW_ID, smiles_column}:
         raise ValueError("The nested CV endpoint must be distinct from row IDs and SMILES.")
     features = list(feature_columns)
-    if (
+    if graph and features:
+        raise ValueError("Graph nested CV takes SMILES only, without tabular features.")
+    if not graph and (
         not features
         or len(set(features)) != len(features)
         or set(features) & {ROW_ID, target, smiles_column}
@@ -387,6 +437,15 @@ def run_nested_cv(
         random_state=seed,
         smiles_column=smiles_column,
     )
+    if graph:
+        from cs_copilot.tools.chemistry.standardize import standardize_smiles_column
+
+        # Assign identical scaffold folds to all backends before normalizing model inputs.
+        if smiles_column not in data:
+            raise ValueError("Nested Chemprop requires SMILES for every source row.")
+        data = standardize_smiles_column(data, smiles_column)
+        if data[smiles_column].isna().any():
+            raise ValueError("Nested Chemprop requires valid SMILES for every source row.")
     task = PredictionTaskSpec(
         task_type=request.task_type, smiles_columns=[smiles_column], target_columns=[target]
     )
@@ -400,6 +459,7 @@ def run_nested_cv(
     folder = Path(output_dir).expanduser().resolve()
     folder.mkdir(parents=True, exist_ok=True)
     outer_predictions, outer_metrics, fold_records = [], [], []
+    inner_predictions = []
     n_fits = 0
     with tempfile.TemporaryDirectory(dir=folder) as staging:
         scratch = Path(staging)
@@ -422,11 +482,18 @@ def run_nested_cv(
             )
 
         for partition in partitions:
+            # Keep only the current winner's OOF predictions. The sequential
+            # study resolves exact ties in favour of the earliest trial.
+            retained = None
 
             def evaluate_candidate(selected, partition=partition):
+                nonlocal retained
                 folds = []
+                predictions = []
                 for inner in partition["inner_folds"]:
                     frame, trained_labels = fit(inner["train"], inner["val"], selected)
+                    if capture_inner_oof:
+                        predictions.append(frame.assign(inner_fold=inner["inner_fold"]))
                     value = _score(frame, request, trained_labels).get(objective["metric"])
                     if value is None or not math.isfinite(value):
                         raise ValueError(
@@ -437,6 +504,9 @@ def run_nested_cv(
                         {"inner_fold": inner["inner_fold"], "n": len(frame), "score": value}
                     )
                 mean_score = float(np.mean([fold["score"] for fold in folds]))
+                loss = mean_score if objective["direction"] == "minimize" else -mean_score
+                if capture_inner_oof and (retained is None or loss < retained[0]):
+                    retained = (loss, selected, predictions)
                 return {
                     "objective": mean_score,
                     "metrics": {"all": {objective["metric"]: mean_score}},
@@ -444,7 +514,8 @@ def run_nested_cv(
                 }
 
             if config is not None and config.parameters:
-                study = OptunaTuningAdapter(backend_name).run(
+                adapter = GraphHeadTuningAdapter() if graph else OptunaTuningAdapter(backend_name)
+                study = adapter.run(
                     config=config, fixed_parameters=fixed, evaluate=evaluate_candidate
                 )
                 if not study.best_trial or study.failed_trials:
@@ -460,6 +531,14 @@ def run_nested_cv(
                     **evaluate_candidate(fixed),
                 }
                 trials = [best]
+            if capture_inner_oof:
+                if retained is None or {**fixed, **retained[1]} != {**fixed, **best["params"]}:
+                    raise ValueError("Cannot verify inner predictions for the selected trial.")
+                inner_predictions.append(
+                    pd.concat(retained[2], ignore_index=True).assign(
+                        outer_fold=partition["outer_fold"], selected_trial=best["number"]
+                    )
+                )
             # The outer labels are scored only after the inner study commits to its winner.
             prediction, trained_labels = fit(partition["train"], partition["test"], best["params"])
             prediction.insert(0, "outer_fold", partition["outer_fold"])
@@ -510,6 +589,14 @@ def run_nested_cv(
             details["estimator"] = request.backend.estimator
             if request.backend.clip_to_training_range:
                 details["feature_clipping"] = {"outer_oof": clipping_summary(oof)}
+        elif graph:
+            details["epochs_per_fit"] = params["epochs"]
+            details["early_stopping"] = False
+            details["foundation_model"] = params.get("foundation_model")
+            if details["foundation_model"]:
+                from .advanced_features import CHEMELEON_SHA256
+
+                details["foundation_checkpoint_sha256"] = CHEMELEON_SHA256
         manifest = {
             **details,
             "folds": fold_records,
@@ -531,9 +618,17 @@ def run_nested_cv(
         }
         if backend_name == "lightgbm":
             manifest["package_versions"]["lightgbm"] = version("lightgbm")
+        elif graph:
+            manifest["package_versions"].update(
+                {name: version(name) for name in ("chemprop", "torch", "lightning")}
+            )
+        if generator_recipe is not None:
+            manifest["generator_recipe"] = generator_recipe
+            manifest["package_versions"].update(generator_recipe["versions"])
         if config and config.parameters:
             manifest["package_versions"]["optuna"] = version("optuna")
-        details.update(_write_nested_artifacts(folder, oof, outer_metrics, manifest))
+        inner_oof = pd.concat(inner_predictions, ignore_index=True) if capture_inner_oof else None
+        details.update(_write_nested_artifacts(folder, oof, outer_metrics, manifest, inner_oof))
     return {
         "status": "success",
         "evaluation_only": True,

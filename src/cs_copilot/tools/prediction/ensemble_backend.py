@@ -13,6 +13,7 @@ import pandas as pd
 
 from cs_copilot.tools.features.molecular_feature_toolkit import MolecularFeatureToolkit
 
+from .applicability_domain import advanced_representation_name, prepare_advanced_features
 from .backend import (
     BackendNotAvailableError,
     InvalidPredictionInputError,
@@ -239,6 +240,10 @@ class EnsembleBackend(PredictionBackend):
         self, component: Dict[str, Any], ensemble_record: PredictionModelRecord
     ) -> PredictionModelRecord:
         task_payload = component.get("task") or {}
+        profile = dict(component.get("inference_profile") or {})
+        for key in ("representation_name", "generator_recipe"):
+            if component.get(key):
+                profile.setdefault(key, component[key])
         return PredictionModelRecord(
             model_id=str(component.get("model_id")),
             backend_name=str(component.get("backend_name")),
@@ -250,7 +255,7 @@ class EnsembleBackend(PredictionBackend):
             status=component.get("status", "workflow_demo"),
             known_metrics=dict(component.get("known_metrics") or {}),
             training_data_summary=dict(component.get("training_data_summary") or {}),
-            inference_profile=dict(component.get("inference_profile") or {}),
+            inference_profile=profile,
             selection_hints=dict(component.get("selection_hints") or {}),
             applicability_domain=dict(component.get("applicability_domain") or {}),
             task=PredictionTaskSpec(
@@ -292,6 +297,7 @@ class EnsembleBackend(PredictionBackend):
         slug: str,
         feature_cache: Dict[str, str],
         prefer_rdkit_all: bool,
+        advanced_cache: Optional[Dict[tuple[str, str], pd.DataFrame]] = None,
     ) -> str:
         if not self._requires_feature_preparation(backend_name):
             return source_csv
@@ -299,6 +305,15 @@ class EnsembleBackend(PredictionBackend):
         expected_columns = _expected_feature_columns(record)
         if expected_columns and all(column in source_df.columns for column in expected_columns):
             return source_csv
+
+        if advanced_representation_name(record):
+            assembled = prepare_advanced_features(
+                source_df, record, expected_columns, cache=advanced_cache
+            )
+            component_input = work_dir / "_feature_inputs" / f"{slug}_input.csv"
+            component_input.parent.mkdir(parents=True, exist_ok=True)
+            assembled.to_csv(component_input, index=False)
+            return str(component_input)
 
         representation = _component_representation(component).strip().lower()
         spec = TABULAR_REPRESENTATIONS.get(representation)
@@ -476,6 +491,7 @@ class EnsembleBackend(PredictionBackend):
         component_input_paths: Dict[str, str] = {}
         component_summaries: list[Dict[str, Any]] = []
         feature_cache: Dict[str, str] = {}
+        advanced_cache: Dict[tuple[str, str], pd.DataFrame] = {}
         prefer_rdkit_all = False
         for component in components:
             backend_name = str(component.get("backend_name") or "")
@@ -522,6 +538,7 @@ class EnsembleBackend(PredictionBackend):
                     work_dir=work_dir,
                     slug=slug,
                     feature_cache=feature_cache,
+                    advanced_cache=advanced_cache,
                     prefer_rdkit_all=prefer_rdkit_all,
                 )
                 backend.predict_from_csv(

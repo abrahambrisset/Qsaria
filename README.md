@@ -81,7 +81,7 @@ explicit strategies for:
 - holdout validation;
 - repeated holdout;
 - ordinary random K-fold CV, including repeats;
-- nested scikit-learn and LightGBM CV with random or scaffold folds;
+- nested CV for scikit-learn, LightGBM and Chemprop with random or scaffold folds,
 - full-data training;
 - random, scaffold, and cluster-based splitting where supported.
 
@@ -90,9 +90,12 @@ three inner folds, and five candidate settings use **80 fits per estimator and r
 The [validation and budget guide](docs/modeling-protocol.md#choose-validation-for-the-question-and-fit-budget)
 compares the cost and scientific purpose of each strategy.
 
-Nested benchmarks can also evaluate a fixed ensemble using the members’
-held-out predictions. See the [scikit-learn example](docs/modeling-protocol.md#train-and-compare-scikit-learn-models)
-for equal-weight voting and optional training-range clipping of descriptors.
+Use [Mordred 2D and CheMeleon](docs/modeling-protocol.md#choose-mordred-or-chemeleon)
+to compare named descriptors, frozen fingerprints and end-to-end graph
+fine-tuning. These options are opt-in. Nested ensembles can combine tabular
+and graph candidates with equal weights or weights learned from inner folds.
+The [scikit-learn example](docs/modeling-protocol.md#train-and-compare-scikit-learn-models)
+covers voting and optional training-range clipping.
 
 ### Scientific analysis
 

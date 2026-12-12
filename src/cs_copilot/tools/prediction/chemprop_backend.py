@@ -41,7 +41,7 @@ from .backend import (
 from .backend_capabilities import enrich_backend_environment
 from .chemprop_adapter import normalize_chemprop_classification_predictions
 from .prediction_rows import ROW_ID
-from .qsar_contracts import ChempropHpoptWorkerJob, ChempropRunRequest
+from .qsar_contracts import CHEMELEON_HEAD_PARAMETERS, ChempropHpoptWorkerJob, ChempropRunRequest
 from .training_orchestration import is_classification_task, normalize_task_type
 
 logger = logging.getLogger(__name__)
@@ -124,6 +124,30 @@ class ChempropBackend(PredictionBackend):
 
     backend_name = "chemprop"
     MODEL_EXTENSIONS = (".ckpt", ".pt")
+
+    @staticmethod
+    def _input_smiles_columns(input_path: Path, columns: list[str]) -> list[str]:
+        """The inference facade normalizes a single supplied structure column to smiles."""
+        if len(columns) == 1 and columns[0] != "smiles":
+            header = pd.read_csv(input_path, nrows=0).columns
+            if columns[0] not in header and "smiles" in header:
+                return ["smiles"]
+        return columns
+
+    @staticmethod
+    def _foundation_args(request: ChempropRunRequest, args: list[str]) -> dict[str, str]:
+        if request.foundation_model is None:
+            return {}
+        from .advanced_features import CHEMELEON_SHA256, ensure_chemeleon_weights
+
+        # The named Chemprop provider reads ~/.chemprop/chemeleon_mp.pt. Its
+        # local-path option instead expects a complete, serialized Chemprop MPNN.
+        ensure_chemeleon_weights()
+        args.extend(["--from-foundation", request.foundation_model])
+        return {
+            "foundation_model": request.foundation_model,
+            "foundation_checkpoint_sha256": CHEMELEON_SHA256,
+        }
 
     @staticmethod
     def _classification_targets_from_record(
@@ -574,7 +598,12 @@ class ChempropBackend(PredictionBackend):
         ]
 
         if model_record.task.smiles_columns:
-            args.extend(["--smiles-columns", *model_record.task.smiles_columns])
+            args.extend(
+                [
+                    "--smiles-columns",
+                    *self._input_smiles_columns(input_path, model_record.task.smiles_columns),
+                ]
+            )
 
         if model_record.task.reaction_columns:
             args.extend(["--reaction-columns", *model_record.task.reaction_columns])
@@ -639,7 +668,9 @@ class ChempropBackend(PredictionBackend):
             "cpu",
         ]
         if smiles_columns:
-            args.extend(["--smiles-columns", *[str(column) for column in smiles_columns]])
+            args.extend(
+                ["--smiles-columns", *self._input_smiles_columns(input_path, smiles_columns)]
+            )
 
         completed = self._run_cli(args, progress_label="chemprop_fingerprint")
         cli_output_path = output_path.with_stem(f"{output_path.stem}_0")
@@ -725,6 +756,7 @@ class ChempropBackend(PredictionBackend):
         if task.reaction_columns:
             args.extend(["--reaction-columns", *task.reaction_columns])
 
+        foundation = self._foundation_args(request, args)
         train_fields = {
             "depth",
             "message_hidden_dim",
@@ -793,6 +825,7 @@ class ChempropBackend(PredictionBackend):
         completed_at = datetime.now().astimezone()
         return {
             "backend": self.backend_name,
+            **foundation,
             "command": args,
             "output_dir": str(output_path),
             "stdout": completed.stdout.strip(),
@@ -901,7 +934,23 @@ class ChempropBackend(PredictionBackend):
                 )
             sanitized_resolved_parameters[name] = expected
         sanitized_resolved_parameters.setdefault("raytune_num_samples", 50)
-        sanitized_resolved_parameters.setdefault("search_parameter_keywords", ["basic"])
+        if request.foundation_model:
+            keywords = sanitized_resolved_parameters.setdefault(
+                "search_parameter_keywords", list(CHEMELEON_HEAD_PARAMETERS)
+            )
+            if not set(keywords).issubset(CHEMELEON_HEAD_PARAMETERS):
+                raise ValueError("CheMeleon HPO supports ffn_hidden_dim and ffn_num_layers.")
+            if custom_tuning_space is not None:
+                requested_space = custom_tuning_space.model_dump(
+                    exclude={"backend"}, exclude_none=True
+                )
+                if not set(requested_space).issubset(keywords):
+                    raise ValueError(
+                        "CheMeleon search-space fields must be selected head parameters."
+                    )
+        else:
+            sanitized_resolved_parameters.setdefault("search_parameter_keywords", ["basic"])
+        foundation = self._foundation_args(request, args)
         # Keep both directories short enough for Ray's 107-character AF_UNIX
         # socket limit and clean them up after HPO. They must be distinct: Ray
         # packages the process cwd for its workers, while it writes sessions and
@@ -974,6 +1023,7 @@ class ChempropBackend(PredictionBackend):
         best_config_path = output_path / "best_config.toml"
         return {
             "backend": self.backend_name,
+            **foundation,
             "command": args,
             "output_dir": str(output_path),
             "best_config_path": str(best_config_path) if best_config_path.is_file() else None,

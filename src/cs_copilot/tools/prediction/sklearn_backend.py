@@ -13,6 +13,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 from sklearn.base import BaseEstimator, OneToOneFeatureMixin, TransformerMixin
+from sklearn.compose import ColumnTransformer
 from sklearn.dummy import DummyClassifier, DummyRegressor
 from sklearn.ensemble import RandomForestClassifier, RandomForestRegressor
 from sklearn.impute import SimpleImputer
@@ -141,7 +142,7 @@ def _features(data: pd.DataFrame, columns: list[str]) -> pd.DataFrame:
     if missing:
         raise InvalidPredictionInputError(f"Missing sklearn feature columns: {missing}")
     try:
-        # RDKit descriptors can be undefined. Fold-local median imputation handles
+        # Molecular descriptors can be undefined. Fold-local median imputation handles
         # these identically in training and inference, without discarding molecules.
         return data[columns].apply(pd.to_numeric, errors="raise").replace([np.inf, -np.inf], np.nan)
     except (TypeError, ValueError) as exc:
@@ -339,7 +340,8 @@ class SklearnBackend(PredictionBackend):
         split = _split(run, data, columns)
         train = data.iloc[split["train"]]
         X_train = _features(train, columns)
-        if not X_train.notna().any().any():
+        observed = X_train.notna().any()
+        if not observed.any():
             raise InvalidPredictionInputError(
                 "No training feature contains an observed finite value."
             )
@@ -367,6 +369,14 @@ class SklearnBackend(PredictionBackend):
                     "Regression requires finite numeric measurements."
                 )
         model = _pipeline(run, classification)
+        if not observed.all() and any(c.startswith("mordred_") for c in columns):
+            # SimpleImputer also drops empty columns but warns with hundreds of
+            # descriptor names at every transform. Persist the fold's selection.
+            model.set_params(
+                imputer=ColumnTransformer(
+                    [("median", model["imputer"], observed.index[observed].tolist())]
+                )
+            )
         started = project_now()
         try:
             model.fit(X_train, y_train)
@@ -472,6 +482,7 @@ class SklearnBackend(PredictionBackend):
             "estimator_class": type(model["estimator"]).__name__,
             "estimator_parameters": model["estimator"].get_params(deep=False),
             "feature_imputation": "training_median",
+            "n_features_missing_in_training": int((~observed).sum()),
             "feature_scaling": "standard_scaler" if artifact["scaled"] else "none",
             "clip_to_training_range": run.clip_to_training_range,
             "feature_columns": columns,

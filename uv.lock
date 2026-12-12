@@ -1172,6 +1172,7 @@ prediction = [
     { name = "admet-ai" },
     { name = "chemprop", extra = ["hpopt"] },
     { name = "lightgbm" },
+    { name = "mordredcommunity" },
     { name = "scikit-learn" },
     { name = "tabicl" },
 ]
@@ -1221,6 +1222,7 @@ requires-dist = [
     { name = "lxml-html-clean", specifier = ">=0.4.3" },
     { name = "marimo", specifier = ">=0.18.4" },
     { name = "mcp", marker = "extra == 'mcp'", specifier = ">=1.2,<2" },
+    { name = "mordredcommunity", marker = "extra == 'prediction'", specifier = ">=2.0.7,<3" },
     { name = "newspaper4k", specifier = ">=0.9.3.1" },
     { name = "numba", specifier = ">=0.62.1" },
     { name = "ollama", specifier = ">=0.4.0" },

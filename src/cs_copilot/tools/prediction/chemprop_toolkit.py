@@ -50,7 +50,7 @@ from .outlier_analysis import (
     write_outlier_analysis_artifacts,
     write_outlier_variant_comparison,
 )
-from .qsar_contracts import build_backend_run_request
+from .qsar_contracts import CHEMELEON_HEAD_PARAMETERS, build_backend_run_request
 from .qsar_progress import apply_progress_update
 from .qsar_splitters import (
     build_full_train_split_payload,
@@ -983,6 +983,7 @@ class ChempropToolkit(Toolkit):
             split_label=split_label,
             seed=seed,
             allow_empty_test=bool(train_args.get("final_refit")),
+            standardize_structures=train_args.get("foundation_model") == "CheMeleon",
         )
         backend_train_args = {
             key: value
@@ -1344,6 +1345,7 @@ class ChempropToolkit(Toolkit):
                 split_label="hyperparameter_selection",
                 seed=seed,
                 allow_empty_test=True,
+                standardize_structures=train_args.get("foundation_model") == "CheMeleon",
             )
             hpopt_args = {
                 key: value
@@ -2274,6 +2276,13 @@ class ChempropToolkit(Toolkit):
             if key in tunable_architecture_parameters
         }
         hpo_eligible = has_validation
+        if cleaned_resolved_parameters.get("foundation_model") and hpo_eligible:
+            tuning_options = dict(requested_hyperparameter_tuning or {})
+            if tuning_options.get("enabled", True) and tuning_options.get("parameters") is None:
+                requested_hyperparameter_tuning = {
+                    **tuning_options,
+                    "parameters": list(CHEMELEON_HEAD_PARAMETERS),
+                }
         tuning_config = normalize_tuning_config(
             requested_hyperparameter_tuning,
             backend_name="chemprop",

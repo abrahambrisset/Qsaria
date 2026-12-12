@@ -56,3 +56,15 @@ Build one fresh handoff with `agent="qsaria_training"` and
 once and submit the normalized envelope with `host.submit_output`. A strict
 pre-execution schema rejection returns only its diagnostic and no scientific
 handoff.
+
+## Representation and ensemble choices
+
+Choose generated `mordred_2d` for 2D descriptors or `chemeleon_frozen` for
+fixed fingerprints. Use Chemprop with `backend.foundation_model="CheMeleon"`
+and `representation.kind="molecular_graph"` for end-to-end fine-tuning.
+Keep the frozen and fine-tuned results distinct. For explicit comparisons
+use `representation_names` and `chemprop_foundation_models` with `scratch`
+or `CheMeleon`. Preview fit counts and epochs before graph training.
+Use `nested_ensemble_members` for mixed candidate IDs from the preview.
+Keep equal weights unless the user wants learned weights, then set
+`nested_ensemble_weighting="inner_cv"` and report the weights by outer fold.

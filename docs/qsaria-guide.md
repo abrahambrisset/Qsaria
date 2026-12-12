@@ -506,6 +506,12 @@ Representations avancees explicites:
 
 - `morgan_binary_count_rdkit_all`
 - `morgan_rdkit_all`
+- `mordred_2d` pour les descripteurs moléculaires 2D
+- `chemeleon_frozen` pour les empreintes du modèle préentraîné figé
+
+Pour ajuster aussi les poids de l’encodeur, choisir Chemprop avec
+`foundation_model="CheMeleon"`. Les [exemples du protocole](modeling-protocol.md#choose-mordred-or-chemeleon)
+couvrent le mode hors ligne, les coûts de calcul et les ensembles mixtes.
 
 Prompts:
 
@@ -596,7 +602,7 @@ Regle pratique:
 - `cross_validation` distribue les observations de développement entre des
   plis aléatoires. Le protocole peut réserver un jeu de test indépendant et
   réentraîner le modèle sur les données de développement.
-- `nested_cv` évalue LightGBM ou scikit-learn sur une cible, avec des plis aléatoires ou par
+- `nested_cv` évalue LightGBM, scikit-learn ou Chemprop sur une cible, avec des plis aléatoires ou par
   squelette. La recherche d’hyperparamètres se déroule dans les plis internes.
   L’entraînement direct et le benchmark utilisent par défaut cinq plis externes,
   trois plis internes et cinq essais par pli externe. Il faut ainsi 80

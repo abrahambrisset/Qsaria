@@ -506,6 +506,12 @@ Explicit advanced representations:
 
 - `morgan_binary_count_rdkit_all`
 - `morgan_rdkit_all`
+- `mordred_2d` for named 2D descriptors
+- `chemeleon_frozen` for fixed pretrained graph fingerprints
+
+To fine-tune the encoder, choose Chemprop with `foundation_model="CheMeleon"`.
+The [protocol examples](modeling-protocol.md#choose-mordred-or-chemeleon) cover
+offline weights, graph budgets and mixed ensembles.
 
 Prompts:
 
@@ -596,7 +602,7 @@ Practical rule:
 | How well does the model predict on one held-out sample? | `standard_qsar` (random 80/10/10) or a custom `holdout` | One core fit |
 | How much does the score vary across splits? | `repeated_holdout` with random, scaffold or cluster partitions | One core fit per repeat |
 | How well does the model predict across development rows? | Random `cross_validation`, with an optional reserved test set | One core fit per fold and repeat, plus an optional final development fit |
-| How well does an inner tuning procedure transfer to unseen molecules or cores? | LightGBM or scikit-learn `nested_cv`, with random or scaffold folds | Outer folds × (inner folds + 1) fits for a fixed configuration |
+| How well does an inner tuning procedure transfer to unseen molecules or cores? | LightGBM, scikit-learn or Chemprop `nested_cv`, with random or scaffold folds | Outer folds × (inner folds + 1) fits for a fixed configuration |
 | How do I train a selected configuration for deployment? | `full_train` | One fit on the supplied rows. Evaluation requires independent labels. |
 
 With tuning, each candidate adds fits on the validation partitions used for

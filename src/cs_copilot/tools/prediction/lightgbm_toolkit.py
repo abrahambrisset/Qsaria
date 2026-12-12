@@ -1862,9 +1862,12 @@ class LightGBMToolkit(Toolkit):
             feature_columns,
             argument_name="feature_columns",
         )
-        normalized_categorical_feature_columns = self._normalize_json_list_argument(
-            categorical_feature_columns,
-            argument_name="categorical_feature_columns",
+        normalized_categorical_feature_columns = (
+            self._normalize_json_list_argument(
+                categorical_feature_columns,
+                argument_name="categorical_feature_columns",
+            )
+            or []
         )
         normalized_split_sizes = self._normalize_json_list_argument(
             split_sizes,
@@ -2625,6 +2628,7 @@ class LightGBMToolkit(Toolkit):
                         normalized_categorical_feature_columns or []
                     ),
                     "random_state": int(split_result.get("seed") or 0),
+                    "split_type": split_result["backend_split_type"],
                     "validation_protocol": protocol_policy["protocol"],
                     "early_stopping_rounds": 0,
                     "deterministic": True,
@@ -2679,6 +2683,19 @@ class LightGBMToolkit(Toolkit):
                         f"{safe_slug(str(split_result.get('strategy_label') or 'holdout'))}_"
                         f"{variant.get('variant_id')}"
                     )
+                    run = variant.get("run")
+                    if run is not None:
+                        # Refit results come directly from the backend. Retain the
+                        # parent split, but give each fit its own label and AD files.
+                        run.update(
+                            strategy=split_result["strategy"],
+                            strategy_family=split_result["strategy_family"],
+                            strategy_label=variant["variant_id"],
+                            backend_split_type=split_result["backend_split_type"],
+                            seed=split_result["seed"],
+                            repeat_index=split_result.get("repeat_index"),
+                            output_dir=str(run_output / run["outlier_variant"]),
+                        )
                     outlier_model_variants.append(variant)
             if outlier_model_variants:
                 outlier_study["status"] = "completed"

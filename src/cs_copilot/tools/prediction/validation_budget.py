@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 from pydantic import TypeAdapter
 
 from .hyperparameter_tuning import default_tuning_parameter_names
 from .qsar_contracts import (
+    CHEMELEON_HEAD_PARAMETERS,
     DEFAULT_NESTED_SEARCH_TRIALS,
     CrossValidation,
     FullTrainValidation,
@@ -182,25 +183,75 @@ def list_catalog(trials: int | None = None) -> list[dict[str, Any]]:
     return rows
 
 
+def add_representation_budget(estimate: dict[str, Any], representations: Sequence[str]) -> None:
+    """Describe work shared across fits, without reading the dataset or loading an encoder."""
+    sizes = {"mordred_2d": (1613, 8), "chemeleon_frozen": (2048, 4)}
+    unique = dict.fromkeys(representations)
+    if "molecular_graph" in unique:
+        from .qsar_training_policy import describe_compute_environment
+
+        environment = describe_compute_environment()
+        estimate["gpu_available"] = environment.get("gpu_available")
+        if estimate["gpu_available"] is not None:
+            estimate["assumptions"] += (
+                " A CUDA GPU was detected on the preview host."
+                if estimate["gpu_available"]
+                else " No CUDA GPU was detected on the preview host."
+            )
+    tables = [name for name in unique if name in sizes]
+    if tables:
+        estimate["feature_generation"] = [
+            {
+                "representation_name": name,
+                "estimated_columns": sizes[name][0],
+                "raw_bytes_per_row": sizes[name][0] * sizes[name][1],
+            }
+            for name in tables
+        ]
+        footprints = ", ".join(
+            f"{row['representation_name']} ~{row['raw_bytes_per_row']:,} bytes"
+            for row in estimate["feature_generation"]
+        )
+        estimate["assumptions"] += (
+            " Generate one reusable table per requested advanced representation. "
+            f"Estimated raw values per molecule with locked versions ({footprints}). "
+            "Allow extra memory for preprocessing and fitting."
+        )
+
+
 def training_budget(request: QsariaTrainingRequest) -> dict[str, Any]:
     """Resolve the trial budget for a validated single-model training request."""
     candidates = 1
     if request.tuning.enabled:
         parameters = request.tuning.parameters
         if parameters is None:
-            parameters = (
-                sklearn_tuning_parameters(
+            if isinstance(request.backend, SklearnConfig):
+                parameters = sklearn_tuning_parameters(
                     request.backend.estimator, request.task_type, request.backend.kernel
                 )
-                if isinstance(request.backend, SklearnConfig)
-                else default_tuning_parameter_names(request.backend.name, request.tuning.engine)
-            )
+            elif request.validation.kind == "nested_cv" and request.backend.name == "chemprop":
+                parameters = CHEMELEON_HEAD_PARAMETERS
+            else:
+                parameters = default_tuning_parameter_names(
+                    request.backend.name, request.tuning.engine
+                )
         pinned = request.backend.model_dump(exclude_unset=True, exclude_none=True)
         if any(parameter not in pinned for parameter in parameters):
             candidates = request.tuning.n_trials
     estimate = estimate_validation_budget(
         request.validation, candidate_count=candidates, backend_name=request.backend.name
     )
+    if request.representation.kind == "generated":
+        add_representation_budget(estimate, [request.representation.name])
+    elif request.backend.name == "chemprop":
+        add_representation_budget(estimate, ["molecular_graph"])
+    if request.backend.name == "chemprop" and request.validation.kind == "nested_cv":
+        estimate["epochs_per_fit"] = request.backend.epochs
+        estimate["assumptions"] += (
+            f" Each graph fit starts from a fresh {request.backend.foundation_model or 'Chemprop'} "
+            f"initialization and trains for {request.backend.epochs} "
+            f"{'epoch' if request.backend.epochs == 1 else 'epochs'}."
+        )
     if isinstance(request.backend, SklearnConfig) and request.backend.clip_to_training_range:
         estimate["assumptions"] += " Each fit bounds new features to its own training range."
     return estimate
@@ -215,8 +266,13 @@ def render_validation_budget(estimate: Mapping[str, Any]) -> str:
         ]
         for row in rows:
             if row.get("member_ids"):
+                weighting = (
+                    "Weights are learned on inner folds"
+                    if row.get("weighting") == "inner_cv"
+                    else "Weights are equal"
+                )
                 lines.append(
-                    f"{row['candidate_id']}: 0 additional fits. "
+                    f"{row['candidate_id']} uses 0 additional fits. {weighting}. "
                     f"{row['aggregation_strategy']} reuses outer-fold predictions from {', '.join(row['member_ids'])}."
                 )
             else:

@@ -43,6 +43,12 @@ REPORTING_FILES = (
 )
 
 SUPPORTING_SCIENTIFIC_FILES = (
+    "src/cs_copilot/tools/prediction/advanced_features.py",
+    "src/cs_copilot/tools/prediction/applicability_domain.py",
+    "src/cs_copilot/tools/prediction/chemprop_backend.py",
+    "src/cs_copilot/tools/prediction/inner_ensemble.py",
+    "src/cs_copilot/tools/prediction/nested_graph.py",
+    "src/cs_copilot/tools/prediction/tabular_representations.py",
     "src/cs_copilot/tools/prediction/catalog.py",
     "src/cs_copilot/tools/prediction/ensemble_backend.py",
     "src/cs_copilot/tools/prediction/external_evaluation.py",

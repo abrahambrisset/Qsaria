@@ -219,8 +219,24 @@ def _hydrate_inference_profile_from_summary(
         )
     if not profile.get("representation_name") and summary_payload.get("representation_name"):
         profile["representation_name"] = summary_payload.get("representation_name")
+    recipe = summary_payload.get("generator_recipe") or _mapping_or_empty(
+        summary_payload.get("feature_preparation")
+    ).get("generator_recipe")
+    if recipe:
+        if profile.get("generator_recipe") and profile["generator_recipe"] != recipe:
+            raise ValueError("The inference generator recipe differs from the training recipe.")
+        profile["generator_recipe"] = recipe
     if summary_payload.get("summary_path") and not profile.get("feature_columns_source"):
         profile["feature_columns_source"] = summary_payload.get("summary_path")
+    # Compact registry payloads contain only a sample of descriptor names.
+    # Recover the ordered schema before this session's first prediction.
+    source = profile.get("feature_columns_source")
+    if profile.get("generator_recipe") and source and not profile.get("feature_columns"):
+        path = Path(str(source)).expanduser()
+        if path.is_file():
+            stored = json.loads(path.read_text())
+            if isinstance(stored.get("feature_columns"), list):
+                profile["feature_columns"] = stored["feature_columns"]
     for key in (
         "task_kind",
         "class_labels",
@@ -718,7 +734,11 @@ class ModelRegistryToolkit(Toolkit):
             not_recommended_for=not_recommended_for or [],
             known_metrics=known_metrics or {},
             training_data_summary=training_data_summary or {},
-            inference_profile=inference_profile or {},
+            inference_profile=_hydrate_inference_profile_from_summary(
+                current_profile=inference_profile or {},
+                override_profile=None,
+                summary_payload=training_data_summary or {},
+            ),
             selection_hints=selection_hints or {},
             applicability_domain=applicability_domain or {},
         )
@@ -1388,6 +1408,12 @@ class ModelRegistryToolkit(Toolkit):
             )
         if copied_feature_preparation:
             metadata["feature_preparation"] = copied_feature_preparation
+        recipe = record.inference_profile.get("generator_recipe") or copied_feature_preparation.get(
+            "generator_recipe"
+        )
+        if recipe:
+            metadata["generator_recipe"] = recipe
+            metadata["inference_profile"]["generator_recipe"] = recipe
         if copied_activity_cliff_artifacts:
             activity_payload = source_artifacts.get("activity_cliffs") or {}
             metadata["activity_cliffs"] = {
@@ -1510,6 +1536,8 @@ class ModelRegistryToolkit(Toolkit):
             }
         )
         payload.update(_classification_metadata(record))
+        if record.inference_profile.get("generator_recipe"):
+            payload["generator_recipe"] = record.inference_profile["generator_recipe"]
         tuning_provenance = _tuning_provenance_from_record(record)
         if tuning_provenance:
             tuning_provenance = dict(tuning_provenance)
